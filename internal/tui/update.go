@@ -116,10 +116,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.expired > 0 {
 			m.message = dimStyle.Render(fmt.Sprintf("%d expired watch(es) removed", msg.expired))
 		}
-		if len(m.watches) > 0 {
-			return m, watchTicker()
+		var cmds []tea.Cmd
+		if len(msg.bookedDescs) > 0 {
+			// Refresh bookings so the main menu / manage screen reflects the
+			// new auto-booking. Also refresh the calendar if it's visible so
+			// the booked cell flips from "watch" to "yours".
+			cmds = append(cmds, m.fetchBookings())
+			if m.screen == screenCalendar {
+				cmds = append(cmds, m.fetchCalendar())
+			}
 		}
-		return m, nil
+		if len(m.watches) > 0 {
+			cmds = append(cmds, watchTicker())
+		}
+		return m, tea.Batch(cmds...)
 	}
 	return m, nil
 }
