@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -65,8 +66,12 @@ func TestSaveEnvFileRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("file perms %o, want 0600", perm)
+	// Windows reports POSIX-style perms as 0666 regardless of what we set;
+	// the chmod in saveEnvFile is a no-op there. Skip on Windows.
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file perms %o, want 0600", perm)
+		}
 	}
 
 	t.Setenv("APTUS_USERNAME", "")
