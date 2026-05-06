@@ -1,6 +1,6 @@
-// Command laundrybot is a TUI for booking laundry slots on the Aptus
-// portal. It also runs a headless watch mode (`--watch`) that polls for
-// queued slots and auto-books them when they free up.
+// Command laundrybot is a TUI for booking laundry slots on Aptus portals.
+// It also runs a headless watch mode (`--watch`) that polls for queued slots
+// and auto-books them when they free up.
 package main
 
 import (
@@ -25,8 +25,6 @@ import (
 	"golang.org/x/term"
 )
 
-const defaultBaseURL = "https://portal.example.com/AptusPortal"
-
 func main() {
 	headless := flag.Bool("watch", false, "run headless watch mode (poll watched slots and auto-book)")
 	flag.Usage = func() {
@@ -44,18 +42,18 @@ func main() {
 	}
 	loadEnvFile(envPath)
 
-	baseURL := envOr("APTUS_BASE_URL", defaultBaseURL)
+	baseURL := os.Getenv("APTUS_BASE_URL")
 	username := os.Getenv("APTUS_USERNAME")
 	password := os.Getenv("APTUS_PASSWORD")
 
-	if username == "" || password == "" {
-		fmt.Println("No credentials found. Let's set up your account.")
+	if baseURL == "" || username == "" || password == "" {
+		fmt.Println("Let's set up your account.")
 		fmt.Println()
-		username, password = promptCredentials()
+		baseURL, username, password = promptSetup(baseURL, username, password)
 		if err := saveEnvFile(envPath, baseURL, username, password); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: could not save credentials: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: could not save config: %v\n", err)
 		} else {
-			fmt.Printf("\nCredentials saved to %s\n\n", envPath)
+			fmt.Printf("\nConfig saved to %s\n\n", envPath)
 		}
 	}
 
@@ -156,10 +154,38 @@ func runHeadlessWatch(baseURL, username, password, watchesPath string) {
 	}
 }
 
+// promptSetup prompts for any of baseURL/username/password that are still
+// empty. Returns the resolved triple.
+func promptSetup(baseURL, username, password string) (string, string, string) {
+	if baseURL == "" {
+		baseURL = promptBaseURL()
+	}
+	if username == "" || password == "" {
+		username, password = promptCredentials()
+	}
+	return baseURL, username, password
+}
+
+// promptBaseURL reads the portal URL from stdin. Exits if empty.
+func promptBaseURL() string {
+	fmt.Println("Enter the URL of your Aptus portal.")
+	fmt.Println("Example: https://portal.example.com/AptusPortal")
+	fmt.Print("URL: ")
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		fatal("could not read URL")
+	}
+	url := strings.TrimSpace(scanner.Text())
+	if url == "" {
+		fatal("portal URL is required")
+	}
+	return url
+}
+
 // promptCredentials reads a username (visible) and password (hidden) from the
 // terminal. Exits the process if either is empty.
 func promptCredentials() (string, string) {
-	fmt.Print("Username (e.g. 1234-5678-901): ")
+	fmt.Print("Username: ")
 	scanner := bufio.NewScanner(os.Stdin)
 	if !scanner.Scan() {
 		fatal("could not read username")

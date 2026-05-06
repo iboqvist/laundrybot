@@ -18,14 +18,12 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-const defaultBaseURL = "https://portal.example.com/AptusPortal"
-
 func main() {
-	baseURL := envOr("APTUS_BASE_URL", defaultBaseURL)
+	baseURL := os.Getenv("APTUS_BASE_URL")
 	username := os.Getenv("APTUS_USERNAME")
 	password := os.Getenv("APTUS_PASSWORD")
-	if username == "" || password == "" {
-		fmt.Fprintln(os.Stderr, "APTUS_USERNAME and APTUS_PASSWORD must be set")
+	if baseURL == "" || username == "" || password == "" {
+		fmt.Fprintln(os.Stderr, "APTUS_BASE_URL, APTUS_USERNAME, and APTUS_PASSWORD must be set")
 		os.Exit(1)
 	}
 
@@ -406,11 +404,4 @@ func removeWatchHandler(watchesPath string) server.ToolHandlerFunc {
 		}
 		return mcp.NewToolResultText("Removed watch: " + removed.Desc()), nil
 	}
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }

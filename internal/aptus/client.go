@@ -1,4 +1,4 @@
-// Package aptus is an HTTP client for the Aptus laundry-booking portal.
+// Package aptus is an HTTP client for Aptus laundry-booking portals.
 //
 // The portal renders server-side HTML and uses XOR-obfuscated form posts for
 // login. This client mimics a browser session: it parses HTML with goquery,
@@ -27,7 +27,7 @@ const (
 	defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 	defaultTimeout   = 30 * time.Second
 
-	// laundryCategoryID is the Aptus categoryId for laundry rooms on the portal.
+	// laundryCategoryID is the Aptus categoryId for laundry rooms.
 	laundryCategoryID = 35
 
 	// MaxBookingsPerGroup is the per-bookingGroupId limit enforced by the portal.

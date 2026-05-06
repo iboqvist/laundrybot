@@ -1,12 +1,10 @@
 # laundrybot
 
-A TUI and MCP server for booking laundry slots on the [Aptus
-portal](https://portal.example.com/AptusPortal). Browse the calendar, book
-or cancel slots, and queue "watches" that auto-book when an unavailable slot
-frees up.
+A TUI and MCP server for booking laundry slots on Aptus laundry-booking
+portals. Browse the calendar, book or cancel slots, and queue "watches"
+that auto-book when an unavailable slot frees up.
 
-> Aimed at tenants. Probably works with other Aptus
-> deployments — set `APTUS_BASE_URL` to point at yours and try.
+> Set `APTUS_BASE_URL` to point at your portal.
 
 ## Install
 
@@ -20,10 +18,11 @@ source: `go build ./cmd/...`.)
 
 ## Setup
 
-Set credentials via environment variables:
+Set the portal URL and credentials via environment variables:
 
 ```bash
-export APTUS_USERNAME=1234-5678-901
+export APTUS_BASE_URL=https://portal.example.com/AptusPortal
+export APTUS_USERNAME=...
 export APTUS_PASSWORD=...
 ```
 
@@ -76,7 +75,8 @@ Add to Claude Desktop / Claude Code:
     "laundrybot": {
       "command": "laundrybot-mcp",
       "env": {
-        "APTUS_USERNAME": "1234-5678-901",
+        "APTUS_BASE_URL": "https://portal.example.com/AptusPortal",
+        "APTUS_USERNAME": "...",
         "APTUS_PASSWORD": "..."
       }
     }
