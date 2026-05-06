@@ -11,8 +11,8 @@ frees up.
 ## Install
 
 ```bash
-go install laundrybot/cmd/laundrybot@latest
-go install laundrybot/cmd/laundrybot-mcp@latest
+go install github.com/iboqvist/laundrybot/cmd/laundrybot@latest
+go install github.com/iboqvist/laundrybot/cmd/laundrybot-mcp@latest
 ```
 
 (Binaries land in `$(go env GOBIN)`, defaulting to `~/go/bin`. Building from

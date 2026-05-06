@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"laundrybot/internal/aptus"
+	"github.com/iboqvist/laundrybot/internal/aptus"
 )
 
 func date(y int, m time.Month, d int) time.Time {

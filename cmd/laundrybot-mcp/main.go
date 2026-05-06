@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"laundrybot/internal/aptus"
-	"laundrybot/internal/config"
-	"laundrybot/internal/watch"
+	"github.com/iboqvist/laundrybot/internal/aptus"
+	"github.com/iboqvist/laundrybot/internal/config"
+	"github.com/iboqvist/laundrybot/internal/watch"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"

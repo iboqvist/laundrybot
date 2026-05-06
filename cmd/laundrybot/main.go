@@ -10,14 +10,16 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
-	"laundrybot/internal/aptus"
-	"laundrybot/internal/config"
-	"laundrybot/internal/tui"
-	"laundrybot/internal/watch"
+	"github.com/iboqvist/laundrybot/internal/aptus"
+	"github.com/iboqvist/laundrybot/internal/config"
+	"github.com/iboqvist/laundrybot/internal/tui"
+	"github.com/iboqvist/laundrybot/internal/watch"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
@@ -102,10 +104,15 @@ func runHeadlessWatch(baseURL, username, password, watchesPath string) {
 		return
 	}
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	client := aptus.NewClient(baseURL, username, password)
 	fmt.Println("Logging in...")
 	if err := client.Login(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		fatal("login failed: %v", err)
 	}
 
@@ -139,7 +146,13 @@ func runHeadlessWatch(baseURL, username, password, watchesPath string) {
 			fmt.Println("All watches resolved. Exiting.")
 			return
 		}
-		time.Sleep(poll)
+
+		select {
+		case <-ctx.Done():
+			fmt.Println("\nInterrupted. Exiting.")
+			return
+		case <-time.After(poll):
+		}
 	}
 }
 
@@ -220,7 +233,21 @@ func saveEnvFile(path, baseURL, username, password string) error {
 	}
 	content := fmt.Sprintf("APTUS_BASE_URL=%s\nAPTUS_USERNAME=%s\nAPTUS_PASSWORD=%s\n",
 		baseURL, username, password)
-	return os.WriteFile(path, []byte(content), 0o600)
+	// O_TRUNC + explicit perm so an existing file with looser bits gets tightened.
+	// (os.WriteFile preserves existing permissions.)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func fatal(format string, args ...any) {

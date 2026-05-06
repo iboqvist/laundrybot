@@ -1,4 +1,4 @@
-module laundrybot
+module github.com/iboqvist/laundrybot
 
 go 1.25.0
 

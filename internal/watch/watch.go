@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"laundrybot/internal/aptus"
+	"github.com/iboqvist/laundrybot/internal/aptus"
 )
 
 // Watch records a slot to monitor. Equality across watches is defined by
