@@ -1,3 +1,14 @@
+# State written next to a development checkout (configurable; see config package).
 .env
-laundrybot
+config.env
 watches.json
+
+# Built binaries
+/laundrybot
+/laundrybot-mcp
+
+# Logs
+*.log
+
+# OS
+.DS_Store

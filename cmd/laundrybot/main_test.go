@@ -1,0 +1,83 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadEnvFile(t *testing.T) {
+	t.Setenv("APTUS_USERNAME", "")
+
+	path := filepath.Join(t.TempDir(), "config.env")
+	contents := []byte("# comment\nAPTUS_USERNAME=from-file\nexport APTUS_BASE_URL=https://example.test\n")
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loadEnvFile(path)
+	if got := os.Getenv("APTUS_USERNAME"); got != "from-file" {
+		t.Fatalf("APTUS_USERNAME = %q, want from-file", got)
+	}
+	if got := os.Getenv("APTUS_BASE_URL"); got != "https://example.test" {
+		t.Fatalf("APTUS_BASE_URL = %q, want https://example.test", got)
+	}
+}
+
+func TestLoadEnvFileDoesNotOverwrite(t *testing.T) {
+	t.Setenv("APTUS_USERNAME", "from-env")
+	path := filepath.Join(t.TempDir(), "config.env")
+	if err := os.WriteFile(path, []byte("APTUS_USERNAME=from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loadEnvFile(path)
+	if got := os.Getenv("APTUS_USERNAME"); got != "from-env" {
+		t.Fatalf("APTUS_USERNAME = %q, want from-env (preserved)", got)
+	}
+}
+
+func TestLoadEnvFileMissing(t *testing.T) {
+	// Should not panic or error.
+	loadEnvFile(filepath.Join(t.TempDir(), "does-not-exist"))
+}
+
+func TestEnvOr(t *testing.T) {
+	t.Setenv("LAUNDRYBOT_TEST_KEY", "val")
+	if got := envOr("LAUNDRYBOT_TEST_KEY", "fallback"); got != "val" {
+		t.Fatalf("envOr() = %q, want val", got)
+	}
+	os.Unsetenv("LAUNDRYBOT_TEST_KEY")
+	if got := envOr("LAUNDRYBOT_TEST_KEY", "fallback"); got != "fallback" {
+		t.Fatalf("envOr() = %q, want fallback", got)
+	}
+}
+
+func TestSaveEnvFileRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "config.env")
+
+	if err := saveEnvFile(path, "https://x", "user", "pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("file perms %o, want 0600", perm)
+	}
+
+	t.Setenv("APTUS_USERNAME", "")
+	t.Setenv("APTUS_PASSWORD", "")
+	t.Setenv("APTUS_BASE_URL", "")
+	loadEnvFile(path)
+
+	if got := os.Getenv("APTUS_USERNAME"); got != "user" {
+		t.Fatalf("APTUS_USERNAME = %q", got)
+	}
+	if got := os.Getenv("APTUS_PASSWORD"); got != "pass" {
+		t.Fatalf("APTUS_PASSWORD = %q", got)
+	}
+}
