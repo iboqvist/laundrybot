@@ -1,8 +1,9 @@
 # laundrybot
 
 A TUI and MCP server for booking laundry slots on Aptus laundry-booking
-portals. Browse the calendar, book or cancel slots, and queue "watches"
-that auto-book when an unavailable slot frees up.
+portals. Browse the calendar, book or cancel slots, keep a rolling chain of
+bookings topped up automatically, and mirror your bookings into your calendar
+app via iCal.
 
 > Set `APTUS_BASE_URL` to point at your portal.
 
@@ -41,20 +42,79 @@ laundrybot
 | ------------------ | ------------------------------- |
 | ↑/↓ or k/j         | Navigate                        |
 | Enter              | Select / Book / Cancel          |
-| w                  | Watch slot (auto-book when free)|
 | Tab / Shift+Tab    | Switch room                     |
 | ←/→ or h/l         | Change week                     |
 | r                  | Refresh                         |
 | q / Esc            | Back / Quit                     |
 
-## Headless watch mode
+## Auto-book schedule
+
+Auto-book maintains a rolling chain of bookings: it keeps `targetBookings`
+upcoming slots, each at least `spacingDays` after the previous one. A slot
+stops counting the moment it starts (Aptus only counts not-yet-started
+bookings toward its concurrency limit), which is exactly when the next link
+in the chain gets booked.
+
+With `targetBookings: 2` and `spacingDays: 3`: it's Friday and your next slot
+is Saturday → a slot is booked for Tuesday. When Saturday's slot starts → a
+slot is booked for the following Friday. And so on, forever.
+
+Select "Auto-book" on the main menu to open the settings editor: toggle it
+on/off, dial the numbers and time bounds with ←/→, and check/uncheck rooms
+and weekdays with space. Esc saves and, if enabled, runs a top-up pass
+immediately. The same preferences live in `schedule.json` in the config dir
+for hand editing:
+
+```json
+{
+  "enabled": true,
+  "targetBookings": 2,
+  "spacingDays": 3,
+  "rooms": ["Tvättstuga 2"],
+  "groups": ["Grupp 2", "Grupp 3"],
+  "earliestStart": "16:00",
+  "latestStart": "22:00",
+  "weekdays": []
+}
+```
+
+Empty fields mean "no constraint". `rooms`/`groups` match room names
+case-insensitively (substrings are fine), `earliestStart`/`latestStart` bound
+the slot's start time, and `weekdays` accepts English or Swedish day names
+(`["mon", "lör"]`). Note that Aptus portals cap concurrent bookings
+server-side (2 per user on the deployment this was tested against), so keep
+`targetBookings` within your portal's limit.
+
+## Calendar integration
+
+Active bookings are mirrored to `bookings.ics` in the config dir whenever
+they change (including auto-booked ones, in both the TUI and headless mode).
+Import it into your calendar app, or subscribe to it with any tool that
+watches the file. Event UIDs are stable, so re-imports update events instead
+of duplicating them.
+
+On macOS, bookings can also be pushed straight into Calendar.app. Set
+
+```bash
+LAUNDRYBOT_CALENDAR=Laundrybot
+```
+
+in `config.env` (or the environment) and laundrybot maintains a calendar
+with that name via AppleScript: it is created if missing and its contents
+are fully replaced on every update — so dedicate it to laundrybot. The first
+push triggers a macOS automation prompt ("laundrybot wants to control
+Calendar"); if you deny it, allow it later under System Settings → Privacy &
+Security → Automation.
+
+## Headless mode
 
 ```bash
 laundrybot --watch
 ```
 
-Polls every 30s and auto-books any watched slot that frees up. Exits when all
-watches are resolved or expired.
+Runs the auto-book schedule every 30s without the TUI — suited for a server,
+a tmux session, or a launchd/systemd service. Requires auto-book to be
+enabled in `schedule.json`.
 
 ## MCP server
 
@@ -63,9 +123,7 @@ laundrybot-mcp
 ```
 
 Stdio MCP server exposing tools: `get_bookings`, `get_first_available`,
-`get_booking_groups`, `get_week_calendar`, `book_slot`, `unbook_slot`,
-`get_watches`, `add_watch`, `remove_watch`. Watches set via MCP share state
-with the TUI and the headless poller.
+`get_booking_groups`, `get_week_calendar`, `book_slot`, `unbook_slot`.
 
 Add to Claude Desktop / Claude Code:
 

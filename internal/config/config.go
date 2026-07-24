@@ -38,11 +38,20 @@ func EnvPath() (string, error) {
 	return filepath.Join(d, "config.env"), nil
 }
 
-// WatchesPath returns the path to the watches state file.
-func WatchesPath() (string, error) {
+// IcsPath returns the path to the exported iCalendar file.
+func IcsPath() (string, error) {
 	d, err := Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d, "watches.json"), nil
+	return filepath.Join(d, "bookings.ics"), nil
+}
+
+// SchedulePath returns the path to the auto-booking schedule config.
+func SchedulePath() (string, error) {
+	d, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "schedule.json"), nil
 }

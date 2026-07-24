@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
-	"github.com/iboqvist/laundrybot/internal/watch"
+	"github.com/iboqvist/laundrybot/internal/schedule"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -31,8 +31,8 @@ func (m Model) View() string {
 		m.viewGroupPicker(&b)
 	case screenCalendar:
 		m.viewCalendar(&b)
-	case screenWatches:
-		m.viewWatches(&b)
+	case screenSchedSettings:
+		m.viewSchedSettings(&b)
 	}
 
 	switch {
@@ -67,15 +67,7 @@ func (m Model) mainMenuItems(active []aptus.Booking) []string {
 		items = append(items, bookedStyle.Render(fmt.Sprintf("■ %-12s %-14s %s - %s",
 			titleCase(bk.DateStr), prettyTimeSlot(bk.TimeSlot), bk.Location, bk.Group)))
 	}
-	if len(m.watches) > 0 {
-		items = append(items, fmt.Sprintf("Manage watches (%d active)", len(m.watches)))
-	} else {
-		items = append(items, "Manage watches")
-	}
-	for _, w := range m.watches[:min(len(m.watches), mainMenuPreviewLimit)] {
-		items = append(items, titleStyle.Render(fmt.Sprintf("◎ %-12s %-14s %s",
-			watch.FormatDateSv(w.TargetDate), prettyTimeSlot(w.TimeSlot), w.GroupName)))
-	}
+	items = append(items, m.scheduleSummaryItem())
 	return items
 }
 
@@ -111,29 +103,60 @@ func (m Model) viewGroupPicker(b *strings.Builder) {
 	}
 }
 
-func (m Model) viewWatches(b *strings.Builder) {
-	b.WriteString("  " + prompterPrefix + headerStyle.Render("Here are your active watches.") + "\n\n")
-	if len(m.watches) == 0 {
-		b.WriteString("  No active watches.\n")
-		b.WriteString("  " + dimStyle.Render("Browse the calendar and press w on a slot to watch it.") + "\n")
-		return
+func (m Model) viewSchedSettings(b *strings.Builder) {
+	b.WriteString("  " + prompterPrefix + headerStyle.Render("Auto-book settings") + "\n\n")
+
+	onOff := func(on bool) string {
+		if on {
+			return successStyle.Render("ON")
+		}
+		return dimStyle.Render("OFF")
 	}
-	page := m.watchesPageSize()
-	start := m.watchesOffset
-	end := start + page
-	if end > len(m.watches) {
-		end = len(m.watches)
+	check := func(on bool) string {
+		if on {
+			return "[x] "
+		}
+		return "[ ] "
 	}
-	if start > 0 {
-		b.WriteString("  " + dimStyle.Render(fmt.Sprintf("↑ %d more above", start)) + "\n")
+	clock := func(s string) string {
+		if s == "" {
+			return dimStyle.Render("any")
+		}
+		return s
 	}
-	for i := start; i < end; i++ {
-		w := m.watches[i]
-		line := fmt.Sprintf("%-12s %-14s %s", watch.FormatDateSv(w.TargetDate), w.TimeSlot, w.GroupName)
+
+	selectedGroups := map[int]bool{}
+	for _, g := range m.schedDraft.MatchGroups(m.groups) {
+		selectedGroups[g.ID] = true
+	}
+	selectedDays := m.schedDraft.SelectedWeekdays()
+
+	rows := m.schedRows()
+	for i, row := range rows {
+		var line string
+		switch row.kind {
+		case schedRowEnabled:
+			line = fmt.Sprintf("%-26s %s", "Enabled", onOff(m.schedDraft.Enabled))
+		case schedRowTarget:
+			line = fmt.Sprintf("%-26s %d", "Upcoming bookings to keep", m.schedDraft.TargetBookings)
+		case schedRowSpacing:
+			line = fmt.Sprintf("%-26s %d", "Days between bookings", m.schedDraft.SpacingDays)
+		case schedRowEarliest:
+			line = fmt.Sprintf("%-26s %s", "Earliest start", clock(m.schedDraft.EarliestStart))
+		case schedRowLatest:
+			line = fmt.Sprintf("%-26s %s", "Latest start", clock(m.schedDraft.LatestStart))
+		case schedRowGroup:
+			if i > 0 && rows[i-1].kind != schedRowGroup {
+				b.WriteString("\n  " + dimStyle.Render("Rooms") + "\n")
+			}
+			line = check(selectedGroups[row.group.ID]) + row.group.Name
+		case schedRowWeekday:
+			if i > 0 && rows[i-1].kind != schedRowWeekday {
+				b.WriteString("\n  " + dimStyle.Render("Days") + "\n")
+			}
+			line = check(selectedDays[row.weekday]) + schedule.FormatWeekdaySv(row.weekday)
+		}
 		writeRow(b, line, i == m.cursor)
-	}
-	if end < len(m.watches) {
-		b.WriteString("  " + dimStyle.Render(fmt.Sprintf("↓ %d more below", len(m.watches)-end)) + "\n")
 	}
 }
 
@@ -202,13 +225,8 @@ func (m Model) renderCell(iv aptus.Interval, col, row int) string {
 		return bookedStyle.Render("■ yours")
 	}
 
-	// Unavailable: distinguish watched vs. booked-elsewhere.
+	// Unavailable: distinguish booked-elsewhere.
 	switch {
-	case m.isWatched(col, row):
-		if isCursor {
-			return selectedStyle.Render("> watch")
-		}
-		return titleStyle.Render("◎ watch")
 	case m.hasOtherRoomBooking(col, row):
 		if isCursor {
 			return selectedStyle.Render("> other")
@@ -232,9 +250,9 @@ func (m Model) footerHints() string {
 	case screenGroupPicker:
 		return "↑/↓ navigate · enter select · esc back"
 	case screenCalendar:
-		return "↑/↓/←/→ navigate · enter book/cancel · w watch · tab room · r refresh · esc back"
-	case screenWatches:
-		return "↑/↓ navigate · pgup/pgdn · g/G top/bottom · enter/d remove · esc back"
+		return "↑/↓/←/→ navigate · enter book/cancel · tab room · r refresh · esc back"
+	case screenSchedSettings:
+		return "↑/↓ navigate · ←/→ adjust · enter/space toggle · d clear time · esc save & back"
 	}
 	return ""
 }
@@ -318,27 +336,6 @@ func (m Model) hasOtherRoomBooking(col, row int) bool {
 	return false
 }
 
-func (m Model) isWatched(col, row int) bool {
-	if col >= len(m.days) || row >= len(m.days[col].Intervals) {
-		return false
-	}
-	groupID := 0
-	if m.calGroupIdx < len(m.groups) {
-		groupID = m.groups[m.calGroupIdx].ID
-	}
-	cell := watch.Watch{
-		GroupID:    groupID,
-		TargetDate: m.calCellDate(col),
-		TimeSlot:   m.days[col].Intervals[row].TimeSlot,
-	}
-	for _, w := range m.watches {
-		if w.Equal(cell) {
-			return true
-		}
-	}
-	return false
-}
-
 func normalizeWS(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, " ", ""), " ", "")
+	return strings.ReplaceAll(strings.ReplaceAll(s, " ", " "), " ", "")
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +85,36 @@ func TestSaveEnvFileRoundtrip(t *testing.T) {
 	}
 	if got := os.Getenv("APTUS_PASSWORD"); got != "pass" {
 		t.Fatalf("APTUS_PASSWORD = %q", got)
+	}
+}
+
+func TestSaveEnvFilePreservesExtraKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.env")
+	initial := "# my config\nLAUNDRYBOT_CALENDAR=Laundrybot\nAPTUS_USERNAME=old\n"
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := saveEnvFile(path, "https://x", "new-user", "new-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, want := range []string{
+		"# my config",
+		"LAUNDRYBOT_CALENDAR=Laundrybot",
+		"APTUS_USERNAME=new-user",
+		"APTUS_PASSWORD=new-pass",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("saved file missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "APTUS_USERNAME=old") {
+		t.Fatalf("old credential should be replaced:\n%s", got)
 	}
 }

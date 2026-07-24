@@ -1,6 +1,6 @@
 // Command laundrybot-mcp exposes the Aptus client as an MCP server over stdio,
-// so an LLM agent can read bookings, browse the calendar, book/cancel slots,
-// and manage watches.
+// so an LLM agent can read bookings, browse the calendar, and book/cancel
+// slots.
 package main
 
 import (
@@ -8,11 +8,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
-	"github.com/iboqvist/laundrybot/internal/config"
-	"github.com/iboqvist/laundrybot/internal/watch"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -27,15 +24,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	watchesPath, err := config.WatchesPath()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "config dir: %v\n", err)
-		os.Exit(1)
-	}
-
 	client := aptus.NewClient(baseURL, username, password)
 	srv := server.NewMCPServer("laundrybot", "1.0.0", server.WithToolCapabilities(true))
-	registerTools(srv, client, watchesPath)
+	registerTools(srv, client)
 
 	if err := server.ServeStdio(srv); err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
@@ -43,7 +34,7 @@ func main() {
 	}
 }
 
-func registerTools(s *server.MCPServer, client *aptus.Client, watchesPath string) {
+func registerTools(s *server.MCPServer, client *aptus.Client) {
 	s.AddTool(
 		mcp.NewTool("get_bookings",
 			mcp.WithDescription("Get your current and past laundry bookings."),
@@ -93,32 +84,6 @@ func registerTools(s *server.MCPServer, client *aptus.Client, watchesPath string
 			mcp.WithNumber("booking_id", mcp.Required(), mcp.Description("Booking ID (from get_bookings)")),
 		),
 		unbookSlotHandler(client),
-	)
-
-	s.AddTool(
-		mcp.NewTool("get_watches",
-			mcp.WithDescription("List active slot watches. Watches monitor unavailable slots and auto-book them when they free up."),
-		),
-		getWatchesHandler(watchesPath),
-	)
-
-	s.AddTool(
-		mcp.NewTool("add_watch",
-			mcp.WithDescription("Add a watch on an unavailable slot. The TUI/headless poller will auto-book it when it becomes free."),
-			mcp.WithNumber("group_id", mcp.Required(), mcp.Description("Booking group ID for the room")),
-			mcp.WithString("group_name", mcp.Required(), mcp.Description("Human-readable group name")),
-			mcp.WithString("target_date", mcp.Required(), mcp.Description("Date of the slot (YYYY-MM-DD)")),
-			mcp.WithString("time_slot", mcp.Required(), mcp.Description("Time range, e.g. '07:00 - 10:00'")),
-		),
-		addWatchHandler(watchesPath),
-	)
-
-	s.AddTool(
-		mcp.NewTool("remove_watch",
-			mcp.WithDescription("Remove an active watch by index (0-based, from get_watches)."),
-			mcp.WithNumber("index", mcp.Required(), mcp.Description("Index of the watch to remove")),
-		),
-		removeWatchHandler(watchesPath),
 	)
 }
 
@@ -270,7 +235,6 @@ func getWeekCalendarHandler(client *aptus.Client) server.ToolHandlerFunc {
 		}
 		sb.WriteString("Legend: 🟢 Free  🔵 Your booking  ⚫ Unavailable\n")
 		sb.WriteString("To book a free slot: book_slot with the pass_no/pass_date/group_id shown.\n")
-		sb.WriteString("To watch an unavailable slot: add_watch with target_date and time_slot.\n")
 
 		return mcp.NewToolResultText(sb.String()), nil
 	}
@@ -309,99 +273,5 @@ func unbookSlotHandler(client *aptus.Client) server.ToolHandlerFunc {
 			return mcp.NewToolResultErrorf("unbooking failed: %v", err), nil
 		}
 		return mcp.NewToolResultText(fmt.Sprintf("Successfully cancelled booking %d.", bookingID)), nil
-	}
-}
-
-func getWatchesHandler(watchesPath string) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		watches, err := watch.Load(watchesPath)
-		if err != nil {
-			return mcp.NewToolResultErrorf("load watches: %v", err), nil
-		}
-		if len(watches) == 0 {
-			return mcp.NewToolResultText("No active watches."), nil
-		}
-
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "Active watches (%d):\n", len(watches))
-		for i, w := range watches {
-			fmt.Fprintf(&sb, "  %d. %s  %s  %s  [group_id=%d]\n",
-				i, watch.FormatDateSv(w.TargetDate), w.TimeSlot, w.GroupName, w.GroupID)
-		}
-		return mcp.NewToolResultText(sb.String()), nil
-	}
-}
-
-func addWatchHandler(watchesPath string) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		groupID, err := req.RequireInt("group_id")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		groupName, err := req.RequireString("group_name")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		targetDateStr, err := req.RequireString("target_date")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		timeSlot, err := req.RequireString("time_slot")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		targetDate, err := time.ParseInLocation("2006-01-02", targetDateStr, time.Local)
-		if err != nil {
-			return mcp.NewToolResultErrorf("invalid target_date: %v", err), nil
-		}
-
-		w := watch.Watch{
-			GroupID:    groupID,
-			GroupName:  groupName,
-			TargetDate: targetDate,
-			TimeSlot:   timeSlot,
-		}
-
-		watches, err := watch.Load(watchesPath)
-		if err != nil {
-			return mcp.NewToolResultErrorf("load watches: %v", err), nil
-		}
-		for _, existing := range watches {
-			if existing.Equal(w) {
-				return mcp.NewToolResultError("A watch for this slot already exists."), nil
-			}
-		}
-		watches = append(watches, w)
-		watch.Sort(watches)
-		if err := watch.Save(watchesPath, watches); err != nil {
-			return mcp.NewToolResultErrorf("save watches: %v", err), nil
-		}
-
-		return mcp.NewToolResultText("Watch added: " + w.Desc()), nil
-	}
-}
-
-func removeWatchHandler(watchesPath string) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		idx, err := req.RequireInt("index")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		watches, err := watch.Load(watchesPath)
-		if err != nil {
-			return mcp.NewToolResultErrorf("load watches: %v", err), nil
-		}
-		if idx < 0 || idx >= len(watches) {
-			return mcp.NewToolResultErrorf("invalid watch index %d (have %d watches)", idx, len(watches)), nil
-		}
-
-		removed := watches[idx]
-		watches = append(watches[:idx], watches[idx+1:]...)
-		if err := watch.Save(watchesPath, watches); err != nil {
-			return mcp.NewToolResultErrorf("save watches: %v", err), nil
-		}
-		return mcp.NewToolResultText("Removed watch: " + removed.Desc()), nil
 	}
 }

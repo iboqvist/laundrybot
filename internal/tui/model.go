@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
-	"github.com/iboqvist/laundrybot/internal/watch"
+	"github.com/iboqvist/laundrybot/internal/ical"
+	"github.com/iboqvist/laundrybot/internal/schedule"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,7 +21,6 @@ import (
 // ── Styles ────────────────────────────────────────────────────────────────
 
 var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
 	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("14"))
 	dimStyle      = lipgloss.NewStyle().Faint(true)
 	successStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
@@ -33,10 +33,10 @@ var (
 
 const (
 	prompterPrefix = "🧺🤖: "
-	watchPollEvery = 30 * time.Second
+	pollEvery      = 30 * time.Second
 
-	// mainMenuPreviewLimit caps how many bookings/watches are listed inline on
-	// the main menu. The full lists live on dedicated screens.
+	// mainMenuPreviewLimit caps how many bookings are listed inline on the
+	// main menu. The full list lives on the manage screen.
 	mainMenuPreviewLimit = 3
 )
 
@@ -50,7 +50,7 @@ const (
 	screenManageBookings
 	screenGroupPicker
 	screenCalendar
-	screenWatches
+	screenSchedSettings
 )
 
 // ── Messages ──────────────────────────────────────────────────────────────
@@ -77,18 +77,17 @@ type actionDoneMsg struct {
 	msg string
 	err error
 }
-type watchTickMsg struct{}
-type watchCheckDoneMsg struct {
+type pollTickMsg struct{}
+type scheduleCheckDoneMsg struct {
 	bookedDescs []string
-	remaining   []watch.Watch
-	expired     int
+	err         error
 }
+type calendarPushDoneMsg struct{ err error }
 
 // ── Model ─────────────────────────────────────────────────────────────────
 
 type Model struct {
-	client      *aptus.Client
-	watchesPath string
+	client *aptus.Client
 
 	screen   screen
 	cursor   int
@@ -112,9 +111,21 @@ type Model struct {
 	calRowTarget int             // desired row after fetch (-1 = keep unset, >= 0 = exact)
 	calBookings  []aptus.Booking // user's bookings across all rooms
 
-	// Watches
-	watches       []watch.Watch
-	watchesOffset int
+	// Auto-booking schedule. schedDraft is the working copy edited on the
+	// settings screen; it's applied to schedule (and disk) on exit, so the
+	// poll ticker never books against a half-edited config.
+	schedule     schedule.Config
+	schedDraft   schedule.Config
+	schedulePath string
+
+	// iCal export; empty disables it. calendarName is the Calendar.app
+	// calendar mirrored via AppleScript push (empty disables; macOS only).
+	// calendarPushed tracks whether the initial push has happened, so a
+	// freshly configured calendar gets populated even when the .ics file is
+	// already up to date.
+	icsPath        string
+	calendarName   string
+	calendarPushed bool
 
 	// Window
 	windowH int
@@ -125,26 +136,38 @@ type Model struct {
 	confirmAction func() tea.Msg
 }
 
-// New constructs a model. watchesPath is where watches are persisted.
-func New(client *aptus.Client, watchesPath string) Model {
+// New constructs a model. schedulePath holds the auto-booking preferences;
+// icsPath is where the iCal export is written ("" disables it); calendarName
+// is the Calendar.app calendar to push bookings into ("" disables it).
+func New(client *aptus.Client, schedulePath, icsPath, calendarName string) Model {
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	m := Model{
-		client:      client,
-		watchesPath: watchesPath,
-		screen:      screenMain,
-		spinner:     s,
-		loading:     true,
+		client:       client,
+		schedulePath: schedulePath,
+		icsPath:      icsPath,
+		calendarName: calendarName,
+		screen:       screenMain,
+		spinner:      s,
+		loading:      true,
 	}
-	ws, _ := watch.Load(watchesPath)
-	m.watches = ws
+	cfg, err := schedule.Load(schedulePath)
+	m.schedule = cfg
+	if err != nil {
+		m.message = errorStyle.Render("Schedule config ignored: " + err.Error())
+	}
 	return m
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.spinner.Tick, m.doLogin}
-	if len(m.watches) > 0 {
-		cmds = append(cmds, watchTicker())
+	// The poll ticker runs for the whole session (it no-ops while auto-book
+	// is off) — a single perpetual loop can't stack duplicates when the
+	// feature is toggled at runtime.
+	cmds := []tea.Cmd{m.spinner.Tick, m.doLogin, pollTicker()}
+	if m.schedule.Enabled {
+		// Run a top-up pass right away so a used-up booking is replaced as
+		// soon as the app opens, not 30s later.
+		cmds = append(cmds, m.checkSchedule())
 	}
 	return tea.Batch(cmds...)
 }
@@ -205,41 +228,43 @@ func (m *Model) shiftWeek(days int) {
 	m.calPassDate = d.AddDate(0, 0, days).Format("2006-01-02")
 }
 
-func watchTicker() tea.Cmd {
-	return tea.Tick(watchPollEvery, func(time.Time) tea.Msg {
-		return watchTickMsg{}
+func pollTicker() tea.Cmd {
+	return tea.Tick(pollEvery, func(time.Time) tea.Msg {
+		return pollTickMsg{}
 	})
 }
 
-func (m Model) checkWatches() tea.Cmd {
-	watches := append([]watch.Watch(nil), m.watches...)
+func (m Model) checkSchedule() tea.Cmd {
+	cfg := m.schedule
 	client := m.client
 	return func() tea.Msg {
-		res := watch.RunPass(context.Background(), client, watches, time.Now())
-		descs := make([]string, len(res.Booked))
-		for i, w := range res.Booked {
-			descs[i] = w.Desc()
+		booked, err := schedule.RunPass(context.Background(), client, cfg, time.Now())
+		descs := make([]string, len(booked))
+		for i, b := range booked {
+			descs[i] = b.Desc()
 		}
-		return watchCheckDoneMsg{bookedDescs: descs, remaining: res.Remaining, expired: res.Expired}
+		return scheduleCheckDoneMsg{bookedDescs: descs, err: err}
 	}
 }
 
-// calCellDate computes the actual date for a calendar column.
-// Returns midnight local time so comparisons via Equal() are stable.
-func (m Model) calCellDate(col int) time.Time {
-	ref := time.Now()
-	if m.calPassDate != "" {
-		ref, _ = time.Parse("2006-01-02", m.calPassDate)
+// exportIcs rewrites the iCal file from the given bookings and returns a
+// command that pushes them into Calendar.app when configured — on the first
+// export of the session, and after that only when the bookings changed.
+// Write failures are non-fatal: the export is a convenience mirror.
+func (m *Model) exportIcs(bookings []aptus.Booking) tea.Cmd {
+	if m.icsPath == "" {
+		return nil
 	}
-	// Snap to Monday of the reference week (ISO week starts Monday).
-	wd := ref.Weekday()
-	offset := int(time.Monday - wd)
-	if wd == time.Sunday {
-		offset = -6
+	changed, err := ical.Write(m.icsPath, bookings, time.Now())
+	if err != nil || m.calendarName == "" || (!changed && m.calendarPushed) {
+		return nil
 	}
-	monday := ref.AddDate(0, 0, offset)
-	d := monday.AddDate(0, 0, col)
-	return time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.Local)
+	m.calendarPushed = true
+	name := m.calendarName
+	snapshot := append([]aptus.Booking(nil), bookings...)
+	return func() tea.Msg {
+		return calendarPushDoneMsg{err: ical.Push(context.Background(), name, snapshot, time.Now())}
+	}
 }
 
 func (m Model) refreshCurrentScreen() tea.Cmd {
@@ -254,4 +279,12 @@ func (m Model) refreshCurrentScreen() tea.Cmd {
 		return m.fetchGroups()
 	}
 	return nil
+}
+
+// scheduleSummaryItem renders the main-menu line for the auto-book toggle.
+func (m Model) scheduleSummaryItem() string {
+	if m.schedule.Enabled {
+		return "Auto-book: " + successStyle.Render("ON") + dimStyle.Render(" — "+m.schedule.Summary())
+	}
+	return "Auto-book: " + dimStyle.Render("OFF")
 }

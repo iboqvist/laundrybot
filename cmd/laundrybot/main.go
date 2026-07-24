@@ -1,6 +1,6 @@
 // Command laundrybot is a TUI for booking laundry slots on Aptus portals.
-// It also runs a headless watch mode (`--watch`) that polls for queued slots
-// and auto-books them when they free up.
+// It also runs a headless mode (`--watch`) that polls the auto-book schedule
+// and keeps the booking chain topped up.
 package main
 
 import (
@@ -18,20 +18,21 @@ import (
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
 	"github.com/iboqvist/laundrybot/internal/config"
+	"github.com/iboqvist/laundrybot/internal/ical"
+	"github.com/iboqvist/laundrybot/internal/schedule"
 	"github.com/iboqvist/laundrybot/internal/tui"
-	"github.com/iboqvist/laundrybot/internal/watch"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
 )
 
 func main() {
-	headless := flag.Bool("watch", false, "run headless watch mode (poll watched slots and auto-book)")
+	headless := flag.Bool("watch", false, "run headless mode (poll the auto-book schedule)")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(),
 			"Usage: %s [--watch]\n\n"+
 				"  (no flags)   open the interactive TUI\n"+
-				"  --watch      headless mode: poll watched slots every 30s and exit when all resolve\n",
+				"  --watch      headless mode: poll the auto-book schedule every 30s\n",
 			filepath.Base(os.Args[0]))
 	}
 	flag.Parse()
@@ -57,22 +58,28 @@ func main() {
 		}
 	}
 
-	watchesPath, err := config.WatchesPath()
+	schedulePath, err := config.SchedulePath()
 	if err != nil {
 		fatal("config dir: %v", err)
 	}
+	icsPath, err := config.IcsPath()
+	if err != nil {
+		fatal("config dir: %v", err)
+	}
+	// Calendar.app calendar to mirror bookings into (macOS, optional).
+	calendarName := os.Getenv("LAUNDRYBOT_CALENDAR")
 
 	if *headless {
-		runHeadlessWatch(baseURL, username, password, watchesPath)
+		runHeadless(baseURL, username, password, schedulePath, icsPath, calendarName)
 		return
 	}
-	runTUI(baseURL, username, password, envPath, watchesPath)
+	runTUI(baseURL, username, password, envPath, schedulePath, icsPath, calendarName)
 }
 
-func runTUI(baseURL, username, password, envPath, watchesPath string) {
+func runTUI(baseURL, username, password, envPath, schedulePath, icsPath, calendarName string) {
 	for {
 		client := aptus.NewClient(baseURL, username, password)
-		model := tui.New(client, watchesPath)
+		model := tui.New(client, schedulePath, icsPath, calendarName)
 
 		final, err := tea.NewProgram(model).Run()
 		if err != nil {
@@ -92,13 +99,13 @@ func runTUI(baseURL, username, password, envPath, watchesPath string) {
 	}
 }
 
-func runHeadlessWatch(baseURL, username, password, watchesPath string) {
-	watches, err := watch.Load(watchesPath)
+func runHeadless(baseURL, username, password, schedulePath, icsPath, calendarName string) {
+	sched, err := schedule.Load(schedulePath)
 	if err != nil {
-		fatal("load watches: %v", err)
+		fatal("load schedule: %v", err)
 	}
-	if len(watches) == 0 {
-		fmt.Println("No active watches. Use the TUI to set up watches first.")
+	if !sched.Enabled {
+		fmt.Println("Auto-book is off. Enable it in the TUI (or set \"enabled\": true in schedule.json) first.")
 		return
 	}
 
@@ -114,35 +121,47 @@ func runHeadlessWatch(baseURL, username, password, watchesPath string) {
 		fatal("login failed: %v", err)
 	}
 
-	fmt.Printf("Watching %d slot(s). Polling every 30s.\n", len(watches))
-	for _, w := range watches {
-		fmt.Printf("  ◎ %s\n", w.Desc())
+	fmt.Printf("Auto-book on: %s. Polling every 30s.\n\n", sched.Summary())
+
+	// exportCalendar mirrors bookings to the .ics file and, when configured,
+	// into Calendar.app — on the first call, then only when content changed.
+	pushed := false
+	exportCalendar := func(bookings []aptus.Booking) {
+		changed, err := ical.Write(icsPath, bookings, time.Now())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not write %s: %v\n", icsPath, err)
+			return
+		}
+		if calendarName == "" || (!changed && pushed) {
+			return
+		}
+		pushed = true
+		if err := ical.Push(ctx, calendarName, bookings, time.Now()); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: calendar push failed: %v\n", err)
+		}
 	}
-	fmt.Println()
+
+	if bookings, err := client.GetMyBookings(ctx); err == nil {
+		exportCalendar(bookings)
+	}
 
 	const poll = 30 * time.Second
-	for len(watches) > 0 {
+	for {
 		now := time.Now()
-		res := watch.RunPass(ctx, client, watches, now)
-
 		ts := now.Format("15:04:05")
-		for _, w := range res.Booked {
-			fmt.Printf("\a[%s] ✓ Booked: %s\n", ts, w.Desc())
+
+		booked, err := schedule.RunPass(ctx, client, sched, now)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "[%s] auto-book pass failed: %v\n", ts, err)
 		}
-		if res.Expired > 0 {
-			fmt.Printf("[%s] %d watch(es) expired\n", ts, res.Expired)
+		for _, b := range booked {
+			fmt.Printf("\a[%s] ✓ Auto-booked: %s\n", ts, b.Desc())
 		}
 
-		if len(res.Booked) > 0 || res.Expired > 0 {
-			if err := watch.Save(watchesPath, res.Remaining); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not save watches: %v\n", err)
+		if len(booked) > 0 {
+			if bookings, err := client.GetMyBookings(ctx); err == nil {
+				exportCalendar(bookings)
 			}
-		}
-		watches = res.Remaining
-
-		if len(watches) == 0 {
-			fmt.Println("All watches resolved. Exiting.")
-			return
 		}
 
 		select {
@@ -253,12 +272,35 @@ func loadEnvFile(path string) {
 	}
 }
 
+// saveEnvFile writes the credentials to path, preserving any other KEY=VALUE
+// lines (e.g. LAUNDRYBOT_CALENDAR) and comments already in the file.
 func saveEnvFile(path, baseURL, username, password string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	content := fmt.Sprintf("APTUS_BASE_URL=%s\nAPTUS_USERNAME=%s\nAPTUS_PASSWORD=%s\n",
-		baseURL, username, password)
+
+	managed := map[string]string{
+		"APTUS_BASE_URL": baseURL,
+		"APTUS_USERNAME": username,
+		"APTUS_PASSWORD": password,
+	}
+	var lines []string
+	if data, err := os.ReadFile(path); err == nil {
+		for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+			trimmed := strings.TrimPrefix(strings.TrimSpace(line), "export ")
+			if key, _, ok := strings.Cut(trimmed, "="); ok {
+				if _, isManaged := managed[strings.TrimSpace(key)]; isManaged {
+					continue // rewritten below with the new value
+				}
+			}
+			lines = append(lines, line)
+		}
+	}
+	for _, key := range []string{"APTUS_BASE_URL", "APTUS_USERNAME", "APTUS_PASSWORD"} {
+		lines = append(lines, key+"="+managed[key])
+	}
+	content := strings.Join(lines, "\n") + "\n"
+
 	// O_TRUNC + explicit perm so an existing file with looser bits gets tightened.
 	// (os.WriteFile preserves existing permissions.)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)

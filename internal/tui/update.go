@@ -6,9 +6,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
-	"github.com/iboqvist/laundrybot/internal/watch"
+	"github.com/iboqvist/laundrybot/internal/schedule"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -18,7 +19,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.windowH = msg.Height
-		m.clampWatchesOffset()
 		return m, nil
 
 	case tea.KeyMsg:
@@ -39,12 +39,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case bookingsFetchedMsg:
 		m.loading = false
+		var cmd tea.Cmd
 		if msg.err != nil {
 			if m.screen != screenMain {
 				m.message = errorStyle.Render("Error: " + msg.err.Error())
 			}
 		} else {
 			m.bookings = msg.bookings
+			cmd = m.exportIcs(m.bookings)
 			if m.screen != screenMain {
 				m.message = ""
 			}
@@ -52,7 +54,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.screen == screenManageBookings {
 			m.cursor = 0
 		}
-		return m, nil
+		return m, cmd
 
 	case slotsFetchedMsg:
 		m.loading = false
@@ -81,15 +83,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case calendarFetchedMsg:
 		m.loading = false
+		var cmd tea.Cmd
 		if msg.err != nil {
 			m.message = errorStyle.Render("Error: " + msg.err.Error())
 		} else {
 			m.days = msg.days
 			m.calBookings = msg.bookings
+			cmd = m.exportIcs(m.calBookings)
 			m.message = ""
 		}
 		m.applyCalendarTargets()
-		return m, nil
+		return m, cmd
 
 	case actionDoneMsg:
 		m.loading = false
@@ -98,38 +102,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.message = successStyle.Render(msg.msg)
 		}
-		return m, m.refreshCurrentScreen()
-
-	case watchTickMsg:
-		if len(m.watches) == 0 {
-			return m, nil
-		}
-		return m, m.checkWatches()
-
-	case watchCheckDoneMsg:
-		m.watches = msg.remaining
-		if len(msg.bookedDescs) > 0 || msg.expired > 0 {
-			_ = watch.Save(m.watchesPath, m.watches)
-		}
-		if len(msg.bookedDescs) > 0 {
-			m.message = successStyle.Render("\a🎉 Auto-booked: " + strings.Join(msg.bookedDescs, ", "))
-		} else if msg.expired > 0 {
-			m.message = dimStyle.Render(fmt.Sprintf("%d expired watch(es) removed", msg.expired))
-		}
-		var cmds []tea.Cmd
-		if len(msg.bookedDescs) > 0 {
-			// Refresh bookings so the main menu / manage screen reflects the
-			// new auto-booking. Also refresh the calendar if it's visible so
-			// the booked cell flips from "watch" to "yours".
+		cmds := []tea.Cmd{m.refreshCurrentScreen()}
+		if m.screen == screenFirstAvailable {
+			// The slots screen doesn't refetch bookings on its own; do it so
+			// the main menu and the iCal export pick up the new booking.
 			cmds = append(cmds, m.fetchBookings())
-			if m.screen == screenCalendar {
-				cmds = append(cmds, m.fetchCalendar())
-			}
-		}
-		if len(m.watches) > 0 {
-			cmds = append(cmds, watchTicker())
 		}
 		return m, tea.Batch(cmds...)
+
+	case pollTickMsg:
+		// Perpetual loop started in Init; runs the schedule pass only while
+		// auto-book is on.
+		if m.schedule.Enabled {
+			return m, tea.Batch(m.checkSchedule(), pollTicker())
+		}
+		return m, pollTicker()
+
+	case scheduleCheckDoneMsg:
+		if msg.err != nil || len(msg.bookedDescs) == 0 {
+			// Transient errors are retried on the next tick; stay quiet.
+			return m, nil
+		}
+		m.message = successStyle.Render("\a🗓️ Scheduled: " + strings.Join(msg.bookedDescs, ", "))
+		cmds := []tea.Cmd{m.fetchBookings()}
+		if m.screen == screenCalendar {
+			cmds = append(cmds, m.fetchCalendar())
+		}
+		return m, tea.Batch(cmds...)
+
+	case calendarPushDoneMsg:
+		if msg.err != nil {
+			// Most likely a denied automation permission; make it visible so
+			// the user knows to allow laundrybot → Calendar in System Settings.
+			m.message = errorStyle.Render("Calendar push failed: " + msg.err.Error())
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -173,8 +180,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.screen {
 	case screenCalendar:
 		return m.handleCalendarKey(key)
-	case screenWatches:
-		return m.handleWatchesKey(key)
+	case screenSchedSettings:
+		return m.handleSchedSettingsKey(key)
 	}
 
 	switch key {
@@ -290,9 +297,6 @@ func (m Model) handleCalendarKey(key string) (tea.Model, tea.Cmd) {
 			return m, m.fetchCalendar()
 		}
 
-	case "w":
-		return m.handleCalendarWatch()
-
 	case "r":
 		if !m.loading {
 			m.loading = true
@@ -300,142 +304,6 @@ func (m Model) handleCalendarKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
-}
-
-func (m Model) handleCalendarWatch() (tea.Model, tea.Cmd) {
-	if m.calCol >= len(m.days) || m.calRow >= len(m.days[m.calCol].Intervals) {
-		return m, nil
-	}
-	iv := m.days[m.calCol].Intervals[m.calRow]
-	if iv.Status == aptus.StatusFree || iv.Status == aptus.StatusBooked {
-		// "free" can be booked directly; "booked" means it's already yours.
-		m.message = dimStyle.Render("This slot is already available or yours.")
-		return m, nil
-	}
-
-	groupID := 0
-	groupName := ""
-	if m.calGroupIdx < len(m.groups) {
-		groupID = m.groups[m.calGroupIdx].ID
-		groupName = m.groups[m.calGroupIdx].Name
-	}
-
-	w := watch.Watch{
-		GroupID:    groupID,
-		GroupName:  groupName,
-		TargetDate: m.calCellDate(m.calCol),
-		TimeSlot:   iv.TimeSlot,
-	}
-	for _, existing := range m.watches {
-		if existing.Equal(w) {
-			m.message = dimStyle.Render("Already watching this slot.")
-			return m, nil
-		}
-	}
-
-	m.watches = append(m.watches, w)
-	watch.Sort(m.watches)
-	m.message = ""
-	if err := watch.Save(m.watchesPath, m.watches); err != nil {
-		m.message = errorStyle.Render("Save failed: " + err.Error())
-	}
-	if len(m.watches) == 1 {
-		return m, watchTicker()
-	}
-	return m, nil
-}
-
-func (m Model) handleWatchesKey(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case "ctrl+c", "q", "esc":
-		m.screen = screenMain
-		m.cursor = 0
-		m.watchesOffset = 0
-		m.message = ""
-		return m, nil
-
-	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
-		}
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "down", "j":
-		m.cursor++
-		m.clampCursor()
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "pgup":
-		m.cursor -= m.watchesPageSize()
-		if m.cursor < 0 {
-			m.cursor = 0
-		}
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "pgdown":
-		m.cursor += m.watchesPageSize()
-		m.clampCursor()
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "home", "g":
-		m.cursor = 0
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "end", "G":
-		m.cursor = len(m.watches) - 1
-		if m.cursor < 0 {
-			m.cursor = 0
-		}
-		m.clampWatchesOffset()
-		return m, nil
-
-	case "enter", "d", "backspace":
-		m.removeWatch(m.cursor)
-		m.clampWatchesOffset()
-		return m, nil
-	}
-	return m, nil
-}
-
-func (m Model) watchesPageSize() int {
-	const chrome = 8 // header + blanks + message line + footer + trailing blank
-	const fallback = 20
-	if m.windowH <= 0 {
-		return fallback
-	}
-	if size := m.windowH - chrome; size >= 3 {
-		return size
-	}
-	return 3
-}
-
-func (m *Model) clampWatchesOffset() {
-	if len(m.watches) == 0 {
-		m.watchesOffset = 0
-		return
-	}
-	page := m.watchesPageSize()
-	maxOffset := len(m.watches) - page
-	if maxOffset < 0 {
-		maxOffset = 0
-	}
-	if m.watchesOffset > maxOffset {
-		m.watchesOffset = maxOffset
-	}
-	if m.watchesOffset < 0 {
-		m.watchesOffset = 0
-	}
-	if m.cursor < m.watchesOffset {
-		m.watchesOffset = m.cursor
-	}
-	if m.cursor >= m.watchesOffset+page {
-		m.watchesOffset = m.cursor - page + 1
-	}
 }
 
 func (m Model) calNumRows() int {
@@ -503,8 +371,8 @@ func (m Model) maxCursor() int {
 		return len(m.activeBookings())
 	case screenGroupPicker:
 		return len(m.groups)
-	case screenWatches:
-		return len(m.watches)
+	case screenSchedSettings:
+		return len(m.schedRows())
 	}
 	return 0
 }
@@ -550,7 +418,6 @@ func (m Model) handleSelect() (tea.Model, tea.Cmd) {
 func (m Model) handleMainSelect() (tea.Model, tea.Cmd) {
 	active := m.activeBookings()
 	bookingsShown := min(len(active), mainMenuPreviewLimit)
-	watchesShown := min(len(m.watches), mainMenuPreviewLimit)
 	const navItems = 3 // browse, slots, bookings label
 
 	if m.cursor < navItems {
@@ -580,21 +447,219 @@ func (m Model) handleMainSelect() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	watchLabelIdx := bookingEnd
-	if m.cursor == watchLabelIdx {
-		m.screen = screenWatches
-		m.cursor = 0
-		m.watchesOffset = 0
-		m.message = ""
-		return m, nil
-	}
-
-	watchStart := watchLabelIdx + 1
-	watchEnd := watchStart + watchesShown
-	if m.cursor >= watchStart && m.cursor < watchEnd && len(m.watches) > 0 {
-		m.removeWatch(m.cursor - watchStart)
+	if m.cursor == bookingEnd {
+		return m.openScheduleSettings()
 	}
 	return m, nil
+}
+
+// ── Auto-book settings screen ─────────────────────────────────────────────
+
+type schedRowKind int
+
+const (
+	schedRowEnabled schedRowKind = iota
+	schedRowTarget
+	schedRowSpacing
+	schedRowEarliest
+	schedRowLatest
+	schedRowGroup
+	schedRowWeekday
+)
+
+type schedRow struct {
+	kind    schedRowKind
+	group   aptus.BookingGroup // schedRowGroup only
+	weekday time.Weekday       // schedRowWeekday only
+}
+
+// schedRows lists the settings screen's selectable rows: the fixed parameters,
+// one row per discovered room, and one per weekday.
+func (m Model) schedRows() []schedRow {
+	rows := []schedRow{
+		{kind: schedRowEnabled},
+		{kind: schedRowTarget},
+		{kind: schedRowSpacing},
+		{kind: schedRowEarliest},
+		{kind: schedRowLatest},
+	}
+	for _, g := range m.groups {
+		rows = append(rows, schedRow{kind: schedRowGroup, group: g})
+	}
+	for _, wd := range schedule.WeekOrder {
+		rows = append(rows, schedRow{kind: schedRowWeekday, weekday: wd})
+	}
+	return rows
+}
+
+// openScheduleSettings enters the settings editor on a draft copy of the
+// config, fetching the room list first if it isn't loaded yet.
+func (m Model) openScheduleSettings() (tea.Model, tea.Cmd) {
+	m.schedDraft = m.schedule.Clone()
+	m.screen = screenSchedSettings
+	m.cursor = 0
+	m.message = ""
+	if len(m.groups) == 0 {
+		m.loading = true
+		return m, m.fetchGroups()
+	}
+	return m, nil
+}
+
+func (m Model) handleSchedSettingsKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "ctrl+c", "q", "esc":
+		return m.saveScheduleSettings()
+
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		return m, nil
+
+	case "down", "j":
+		m.cursor++
+		m.clampCursor()
+		return m, nil
+
+	case "left", "h":
+		m.adjustSchedRow(-1)
+		return m, nil
+
+	case "right", "l":
+		m.adjustSchedRow(+1)
+		return m, nil
+
+	case "enter", " ", "space":
+		m.toggleSchedRow()
+		return m, nil
+
+	case "d", "backspace":
+		m.clearSchedRow()
+		return m, nil
+	}
+	return m, nil
+}
+
+// adjustSchedRow tweaks the value under the cursor by delta steps.
+func (m *Model) adjustSchedRow(delta int) {
+	rows := m.schedRows()
+	if m.cursor >= len(rows) {
+		return
+	}
+	switch rows[m.cursor].kind {
+	case schedRowEnabled:
+		m.schedDraft.Enabled = delta > 0
+	case schedRowTarget:
+		m.schedDraft.TargetBookings = clamp(m.schedDraft.TargetBookings+delta, 1, aptus.MaxActiveBookings)
+	case schedRowSpacing:
+		m.schedDraft.SpacingDays = clamp(m.schedDraft.SpacingDays+delta, 0, 14)
+	case schedRowEarliest:
+		m.schedDraft.EarliestStart = adjustClock(m.schedDraft.EarliestStart, delta, 16*60)
+	case schedRowLatest:
+		m.schedDraft.LatestStart = adjustClock(m.schedDraft.LatestStart, delta, 22*60)
+	default:
+		m.toggleSchedRow()
+	}
+}
+
+// toggleSchedRow flips the toggle under the cursor. Emptying a selection is
+// refused rather than silently meaning "match everything".
+func (m *Model) toggleSchedRow() {
+	rows := m.schedRows()
+	if m.cursor >= len(rows) {
+		return
+	}
+	row := rows[m.cursor]
+	switch row.kind {
+	case schedRowEnabled:
+		m.schedDraft.Enabled = !m.schedDraft.Enabled
+
+	case schedRowGroup:
+		selected := map[int]bool{}
+		for _, g := range m.schedDraft.MatchGroups(m.groups) {
+			selected[g.ID] = true
+		}
+		if selected[row.group.ID] && len(selected) == 1 {
+			m.message = dimStyle.Render("At least one room must stay selected.")
+			return
+		}
+		selected[row.group.ID] = !selected[row.group.ID]
+		m.schedDraft.SetSelectedGroups(m.groups, selected)
+		m.message = ""
+
+	case schedRowWeekday:
+		selected := m.schedDraft.SelectedWeekdays()
+		if selected[row.weekday] {
+			count := 0
+			for _, on := range selected {
+				if on {
+					count++
+				}
+			}
+			if count == 1 {
+				m.message = dimStyle.Render("At least one day must stay selected.")
+				return
+			}
+		}
+		selected[row.weekday] = !selected[row.weekday]
+		m.schedDraft.SetSelectedWeekdays(selected)
+		m.message = ""
+
+	default:
+		m.adjustSchedRow(+1)
+	}
+}
+
+// clearSchedRow removes the time bound under the cursor ("any").
+func (m *Model) clearSchedRow() {
+	rows := m.schedRows()
+	if m.cursor >= len(rows) {
+		return
+	}
+	switch rows[m.cursor].kind {
+	case schedRowEarliest:
+		m.schedDraft.EarliestStart = ""
+	case schedRowLatest:
+		m.schedDraft.LatestStart = ""
+	}
+}
+
+// saveScheduleSettings applies the draft, persists it, and returns to the
+// main menu, running an immediate top-up pass if auto-book is on.
+func (m Model) saveScheduleSettings() (tea.Model, tea.Cmd) {
+	if err := schedule.Save(m.schedulePath, m.schedDraft); err != nil {
+		m.message = errorStyle.Render("Save failed: " + err.Error())
+		return m, nil
+	}
+	m.schedule = m.schedDraft
+	m.screen = screenMain
+	m.cursor = 0
+	if m.schedule.Enabled {
+		m.message = dimStyle.Render("Auto-book on: " + m.schedule.Summary())
+		return m, m.checkSchedule()
+	}
+	m.message = dimStyle.Render("Auto-book off.")
+	return m, nil
+}
+
+// adjustClock steps a "HH:MM" bound by hours, starting from def when unset.
+func adjustClock(s string, deltaHours, def int) string {
+	min, ok := schedule.ClockMinutes(s)
+	if !ok {
+		return schedule.FormatClock(def)
+	}
+	return schedule.FormatClock(clamp(min+deltaHours*60, 0, 23*60+59))
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func (m *Model) confirmCancelBooking(bk aptus.Booking) {
@@ -605,19 +670,6 @@ func (m *Model) confirmCancelBooking(bk aptus.Booking) {
 	m.confirmAction = func() tea.Msg {
 		return actionDoneMsg{msg: "✓ Cancelled " + desc, err: client.Unbook(context.Background(), bk.BookingID)}
 	}
-}
-
-func (m *Model) removeWatch(idx int) {
-	if idx < 0 || idx >= len(m.watches) {
-		return
-	}
-	removed := m.watches[idx]
-	m.watches = append(m.watches[:idx], m.watches[idx+1:]...)
-	m.message = dimStyle.Render("Removed watch: " + removed.Desc())
-	if err := watch.Save(m.watchesPath, m.watches); err != nil {
-		m.message = errorStyle.Render("Save failed: " + err.Error())
-	}
-	m.clampCursor()
 }
 
 func (m Model) activeBookings() []aptus.Booking {

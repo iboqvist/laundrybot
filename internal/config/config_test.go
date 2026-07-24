@@ -26,23 +26,25 @@ func TestDirRespectsOverride(t *testing.T) {
 	}
 }
 
-func TestEnvAndWatchesPath(t *testing.T) {
+func TestFilePaths(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LAUNDRYBOT_CONFIG_DIR", root)
 
-	envPath, err := EnvPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if envPath != filepath.Join(root, "config.env") {
-		t.Fatalf("EnvPath() = %q", envPath)
-	}
-
-	wPath, err := WatchesPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if wPath != filepath.Join(root, "watches.json") {
-		t.Fatalf("WatchesPath() = %q", wPath)
+	for _, tt := range []struct {
+		name string
+		fn   func() (string, error)
+		want string
+	}{
+		{"EnvPath", EnvPath, "config.env"},
+		{"SchedulePath", SchedulePath, "schedule.json"},
+		{"IcsPath", IcsPath, "bookings.ics"},
+	} {
+		got, err := tt.fn()
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if got != filepath.Join(root, tt.want) {
+			t.Fatalf("%s() = %q, want %q", tt.name, got, filepath.Join(root, tt.want))
+		}
 	}
 }
