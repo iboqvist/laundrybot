@@ -30,8 +30,12 @@ const (
 	// laundryCategoryID is the Aptus categoryId for laundry rooms.
 	laundryCategoryID = 35
 
-	// MaxBookingsPerGroup is the per-bookingGroupId limit enforced by the portal.
-	MaxBookingsPerGroup = 2
+	// MaxActiveBookings is the concurrent-bookings-per-user limit enforced by
+	// the portal (verified empirically against a live deployment, 2026-07: a
+	// third booking is silently rejected even across distinct groups). Other
+	// deployments may differ; the server-side verification in BookSlot is the
+	// real backstop, this constant just produces a clearer error sooner.
+	MaxActiveBookings = 2
 )
 
 var (
@@ -113,9 +117,8 @@ type Client struct {
 	follow   *http.Client
 	noFollow *http.Client
 
-	mu           sync.Mutex
-	loggedIn     bool
-	cachedGroups []BookingGroup
+	mu       sync.Mutex
+	loggedIn bool
 }
 
 func NewClient(baseURL, username, password string) *Client {
@@ -246,15 +249,49 @@ func (c *Client) Login(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) getDoc(ctx context.Context, path string) (*goquery.Document, error) {
+// getAuthed performs an authenticated GET. Sessions expire server-side after
+// idle periods; the portal then answers any page with a redirect to the login
+// page (which `follow` silently turns into a 200 of login-page HTML). Detect
+// that, re-authenticate once, and retry — otherwise scrapers would parse the
+// login page and quietly return empty results forever.
+func (c *Client) getAuthed(ctx context.Context, rawURL string) (*http.Response, error) {
 	if err := c.Login(ctx); err != nil {
 		return nil, err
 	}
-	req, err := c.newRequest(ctx, http.MethodGet, c.baseURL+path, nil)
-	if err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		req, err := c.newRequest(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.follow.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !landedOnLoginPage(resp) {
+			return resp, nil
+		}
+		resp.Body.Close()
+		if attempt > 0 {
+			return nil, fmt.Errorf("session expired: still redirected to login after re-authenticating")
+		}
+		c.mu.Lock()
+		c.loggedIn = false
+		c.mu.Unlock()
+		if err := c.Login(ctx); err != nil {
+			return nil, fmt.Errorf("session expired, re-login failed: %w", err)
+		}
 	}
-	resp, err := c.follow.Do(req)
+}
+
+// landedOnLoginPage reports whether a redirect-followed response ended up on
+// the login page instead of the requested one. resp.Request is the final
+// request in the redirect chain.
+func landedOnLoginPage(resp *http.Response) bool {
+	return resp.Request != nil && strings.Contains(resp.Request.URL.Path, "/Account/Login")
+}
+
+func (c *Client) getDoc(ctx context.Context, path string) (*goquery.Document, error) {
+	resp, err := c.getAuthed(ctx, c.baseURL+path)
 	if err != nil {
 		return nil, err
 	}
@@ -439,20 +476,15 @@ func (c *Client) BookSlot(ctx context.Context, passNo int, passDate string, book
 		return err
 	}
 
-	groupName := c.lookupGroupName(ctx, bookingGroupID)
 	beforeBookings, _ := c.GetMyBookings(ctx)
-	_, inGroupBefore := countBookings(beforeBookings, groupName)
-	if inGroupBefore >= MaxBookingsPerGroup {
-		return fmt.Errorf("already at max %d bookings for this room", MaxBookingsPerGroup)
+	totalBefore := CountUpcomingBookings(beforeBookings, time.Now())
+	if totalBefore >= MaxActiveBookings {
+		return fmt.Errorf("already at max %d upcoming bookings", MaxActiveBookings)
 	}
 
 	u := fmt.Sprintf("%s/CustomerBooking/Book?passNo=%d&passDate=%s&bookingGroupId=%d",
 		c.baseURL, passNo, passDate, bookingGroupID)
-	req, err := c.newRequest(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.follow.Do(req)
+	resp, err := c.getAuthed(ctx, u)
 	if err != nil {
 		return err
 	}
@@ -463,8 +495,7 @@ func (c *Client) BookSlot(ctx context.Context, passNo int, passDate string, book
 	// The portal sometimes silently rejects bookings (no error page, but the
 	// booking doesn't appear). Re-fetch and verify the count went up.
 	afterBookings, _ := c.GetMyBookings(ctx)
-	totalBefore, _ := countBookings(beforeBookings, "")
-	totalAfter, _ := countBookings(afterBookings, "")
+	totalAfter := CountUpcomingBookings(afterBookings, time.Now())
 	if totalAfter <= totalBefore {
 		return fmt.Errorf("booking rejected by server (active bookings unchanged at %d)", totalAfter)
 	}
@@ -472,66 +503,29 @@ func (c *Client) BookSlot(ctx context.Context, passNo int, passDate string, book
 }
 
 func (c *Client) Unbook(ctx context.Context, bookingID int) error {
-	if err := c.Login(ctx); err != nil {
-		return err
-	}
 	u := fmt.Sprintf("%s/CustomerBooking/Unbook/%d", c.baseURL, bookingID)
-	req, err := c.newRequest(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.follow.Do(req)
+	resp, err := c.getAuthed(ctx, u)
 	if err != nil {
 		return err
 	}
 	return checkBookingResponse(resp, "Unbook")
 }
 
-// lookupGroupName resolves a group ID to its display name, populating the
-// cache lazily. Returns "" if the lookup fails.
-func (c *Client) lookupGroupName(ctx context.Context, groupID int) string {
-	c.mu.Lock()
-	for _, g := range c.cachedGroups {
-		if g.ID == groupID {
-			c.mu.Unlock()
-			return g.Name
-		}
-	}
-	cached := c.cachedGroups != nil
-	c.mu.Unlock()
-
-	if cached {
-		return ""
-	}
-	groups, err := c.GetBookingGroups(ctx)
-	if err != nil {
-		return ""
-	}
-	c.mu.Lock()
-	c.cachedGroups = groups
-	c.mu.Unlock()
-
-	for _, g := range groups {
-		if g.ID == groupID {
-			return g.Name
-		}
-	}
-	return ""
-}
-
-// countBookings returns the total active bookings and how many of them are in
-// the named group. Pass groupName="" to count totals only.
-func countBookings(bookings []Booking, groupName string) (total, inGroup int) {
+// CountUpcomingBookings counts bookings that haven't started yet — the portal
+// only counts those toward MaxActiveBookings, so an ongoing slot frees up
+// capacity the moment it begins. Non-history bookings whose times can't be
+// parsed are counted conservatively.
+func CountUpcomingBookings(bookings []Booking, now time.Time) int {
+	total := 0
 	for _, b := range bookings {
 		if b.IsHistory {
 			continue
 		}
-		total++
-		if groupName != "" && b.Location+" - "+b.Group == groupName {
-			inGroup++
+		if start, _, ok := b.Times(now); !ok || start.After(now) {
+			total++
 		}
 	}
-	return
+	return total
 }
 
 func checkBookingResponse(resp *http.Response, action string) error {
