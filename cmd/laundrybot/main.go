@@ -95,7 +95,9 @@ func main() {
 	case *headless:
 		runWatch(client, store, icsPath, calendarName, notifier)
 	default:
-		runTUI(client, store, icsPath, calendarName, notifier, reauth)
+		if err := runTUI(client, store, icsPath, calendarName, notifier, reauth); err != nil {
+			fatal("%v", err)
+		}
 	}
 }
 
@@ -146,25 +148,24 @@ func setupClient(envPath string) (client aptus.API, store state.Store, reauth fu
 		reauth
 }
 
-func runTUI(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier, reauth func() aptus.API) {
+func runTUI(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier, reauth func() aptus.API) error {
 	for {
 		model := tui.New(client, store, icsPath, calendarName).WithNotifier(notifier)
 
 		final, err := tea.NewProgram(model).Run()
 		if err != nil {
-			fatal("%v", err)
+			return err
 		}
 
 		m := final.(tui.Model)
 		if m.LoginErr == nil {
-			return
+			return nil
 		}
 		fmt.Printf("\nLogin failed: %v\n\n", m.LoginErr)
 		if reauth == nil {
 			// Remote mode: the token/server config is wrong; the user must
 			// fix it outside the TUI. Credentials cannot be re-prompted.
-			fmt.Println("Fix LAUNDRYBOT_SERVER / LAUNDRYBOT_SERVER_TOKEN and retry.")
-			return
+			return errors.New("fix LAUNDRYBOT_SERVER / LAUNDRYBOT_SERVER_TOKEN and retry")
 		}
 		client = reauth()
 	}
@@ -173,11 +174,14 @@ func runTUI(client aptus.API, store state.Store, icsPath, calendarName string, n
 // runWatch runs one headless polling pass loop. It exits after all watches
 // resolve when Auto-book is off; with Auto-book enabled it keeps running.
 func runWatch(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier) {
-	sched, err := store.LoadSchedule()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sched, err := store.LoadSchedule(ctx)
 	if err != nil {
 		fatal("load schedule: %v", err)
 	}
-	watches, err := store.LoadWatches()
+	watches, err := store.LoadWatches(ctx)
 	if err != nil {
 		fatal("load watches: %v", err)
 	}
@@ -185,9 +189,6 @@ func runWatch(client aptus.API, store state.Store, icsPath, calendarName string,
 		fmt.Println("Nothing to monitor. Add a slot watch or enable Auto-book in the TUI first.")
 		return
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	fmt.Println("Logging in...")
 	if err := client.Login(ctx); err != nil {
@@ -281,8 +282,8 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 		now := time.Now()
 		ts := now.Format("15:04:05")
 
-		watches, watchErr := store.LoadWatches()
-		sched, schedErr := store.LoadSchedule()
+		watches, watchErr := store.LoadWatches(ctx)
+		sched, schedErr := store.LoadSchedule(ctx)
 
 		bookedAny := false
 		switch {
@@ -291,7 +292,16 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 		case len(watches) > 0:
 			result := watch.RunPass(ctx, client, watches, now)
 			if len(result.Booked) > 0 || result.Expired > 0 {
-				if err := store.SaveWatches(result.Remaining); err != nil {
+				// Remove resolved watches by identity (delta) rather than
+				// overwriting the list, so a watch added concurrently by a
+				// client is never clobbered.
+				toRemove := append([]watch.Watch(nil), result.Booked...)
+				for _, w := range watches {
+					if watch.Expired(w, now) {
+						toRemove = append(toRemove, w)
+					}
+				}
+				if _, err := store.RemoveWatches(ctx, toRemove); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: could not save watches: %v\n", err)
 				}
 			}
@@ -317,6 +327,9 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 			for _, b := range booked {
 				bookedAny = true
 				fmt.Printf("\a[%s] ✓ Auto-booked: %s\n", ts, b.Desc())
+				if err := notifier.Send(ctx, "Auto-booked: "+b.Desc()); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: notification failed: %v\n", err)
+				}
 			}
 		}
 

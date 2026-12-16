@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/iboqvist/laundrybot/internal/aptus"
 	"github.com/iboqvist/laundrybot/internal/schedule"
 	"github.com/iboqvist/laundrybot/internal/state"
@@ -30,8 +32,30 @@ func settingsModel(t *testing.T) (Model, string) {
 // step feeds one settings-screen key and returns the updated model.
 func step(t *testing.T, m Model, key string) Model {
 	t.Helper()
-	res, _ := m.handleSchedSettingsKey(key)
-	return res.(Model)
+	res, cmd := m.handleSchedSettingsKey(key)
+	return settle(t, res.(Model), cmd)
+}
+
+// settle runs cmd and feeds resulting messages back through Update until no
+// further commands are produced, so async store saves complete.
+func settle(t *testing.T, m Model, cmd tea.Cmd) Model {
+	t.Helper()
+	for cmd != nil {
+		msg := cmd()
+		if msg == nil {
+			return m
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range batch {
+				m = settle(t, m, c)
+			}
+			return m
+		}
+		res, next := m.Update(msg)
+		m = res.(Model)
+		cmd = next
+	}
+	return m
 }
 
 func TestSettingsAdjustSpacingAndSave(t *testing.T) {

@@ -69,24 +69,33 @@ func TestRoundTripAgainstServer(t *testing.T) {
 		t.Fatalf("unbookCalls = %+v", fake.unbookCalls)
 	}
 
-	// Watches: save through the client, verify on disk.
+	// Watches: mutate through the client, verify the server's list.
 	target := watch.Watch{GroupID: 3, GroupName: "Tvättstuga A - Grupp 1", TimeSlot: "07:00 - 10:00", TargetDate: time.Now().AddDate(1, 0, 0)}
-	if err := c.SaveWatches([]watch.Watch{target}); err != nil {
-		t.Fatalf("SaveWatches: %v", err)
-	}
-	watches, err := c.LoadWatches()
+	watches, err := c.AddWatch(context.Background(), target)
 	if err != nil || len(watches) != 1 || !watches[0].Equal(target) {
-		t.Fatalf("watches = %+v err = %v", watches, err)
+		t.Fatalf("AddWatch: watches = %+v err = %v", watches, err)
+	}
+	if watches, err = c.LoadWatches(context.Background()); err != nil || len(watches) != 1 {
+		t.Fatalf("LoadWatches: watches = %+v err = %v", watches, err)
+	}
+	if watches, err = c.RemoveWatch(context.Background(), 0); err != nil || len(watches) != 0 {
+		t.Fatalf("RemoveWatch: watches = %+v err = %v", watches, err)
+	}
+	if _, err = c.AddWatch(context.Background(), target); err != nil {
+		t.Fatalf("AddWatch again: %v", err)
+	}
+	if watches, err = c.RemoveWatches(context.Background(), []watch.Watch{target}); err != nil || len(watches) != 0 {
+		t.Fatalf("RemoveWatches: watches = %+v err = %v", watches, err)
 	}
 
 	// Schedule round trip.
 	cfg := schedule.Default()
 	cfg.Enabled = true
 	cfg.Groups = []string{"Grupp 2"}
-	if err := c.SaveSchedule(cfg); err != nil {
+	if err := c.SaveSchedule(context.Background(), cfg); err != nil {
 		t.Fatalf("SaveSchedule: %v", err)
 	}
-	got, err := c.LoadSchedule()
+	got, err := c.LoadSchedule(context.Background())
 	if err != nil || !got.Enabled || len(got.Groups) != 1 {
 		t.Fatalf("schedule = %+v err = %v", got, err)
 	}

@@ -28,8 +28,8 @@ func TestCalendarWatchTogglePersistsAndRenders(t *testing.T) {
 		}},
 	}
 
-	result, _ := m.handleCalendarWatch()
-	m = result.(Model)
+	result, cmd := m.handleCalendarWatch()
+	m = settle(t, result.(Model), cmd)
 	if len(m.watches) != 1 {
 		t.Fatalf("watch count = %d, want 1", len(m.watches))
 	}
@@ -41,8 +41,8 @@ func TestCalendarWatchTogglePersistsAndRenders(t *testing.T) {
 		t.Fatalf("watched calendar cell rendered as %q", got)
 	}
 
-	result, _ = m.handleCalendarWatch()
-	m = result.(Model)
+	result, cmd = m.handleCalendarWatch()
+	m = settle(t, result.(Model), cmd)
 	if len(m.watches) != 0 {
 		t.Fatalf("second toggle left %d watches, want 0", len(m.watches))
 	}

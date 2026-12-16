@@ -172,19 +172,52 @@ func TestBookErrorSurfaces(t *testing.T) {
 	}
 }
 
-func TestWatchesRoundTrip(t *testing.T) {
-	_, store, h := newTestServer(t)
+func TestWatchesEndpoints(t *testing.T) {
+	_, _, h := newTestServer(t)
 	future := time.Now().AddDate(1, 0, 0)
-	if err := store.SaveWatches([]watch.Watch{{GroupID: 3, GroupName: "Tvättstuga A - Grupp 1", TimeSlot: "07:00 - 10:00", TargetDate: future}}); err != nil {
-		t.Fatal(err)
+	w1 := watch.Watch{GroupID: 3, GroupName: "Tvättstuga A - Grupp 1", TimeSlot: "07:00 - 10:00", TargetDate: future}
+	w2 := watch.Watch{GroupID: 4, GroupName: "Tvättstuga A - Grupp 2", TimeSlot: "10:00 - 13:00", TargetDate: future}
+
+	decode := func(rec *httptest.ResponseRecorder) []watch.Watch {
+		t.Helper()
+		var out []watch.Watch
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v (body %s)", err, rec.Body.String())
+		}
+		return out
 	}
-	rec := do(t, h, http.MethodGet, "/api/watches", "sekrit", nil)
-	var watches []watch.Watch
-	if err := json.Unmarshal(rec.Body.Bytes(), &watches); err != nil {
-		t.Fatalf("decode: %v", err)
+
+	// Add two watches; each call returns the resulting list.
+	rec := do(t, h, http.MethodPost, "/api/watches", "sekrit", w1)
+	if got := decode(rec); len(got) != 1 || got[0].GroupID != 3 {
+		t.Fatalf("after add w1: %+v", got)
 	}
-	if len(watches) != 1 || watches[0].GroupID != 3 {
-		t.Fatalf("watches = %+v", watches)
+	rec = do(t, h, http.MethodPost, "/api/watches", "sekrit", w2)
+	if got := decode(rec); len(got) != 2 {
+		t.Fatalf("after add w2: %+v", got)
+	}
+	// Adding an equal watch is a no-op.
+	rec = do(t, h, http.MethodPost, "/api/watches", "sekrit", w1)
+	if got := decode(rec); len(got) != 2 {
+		t.Fatalf("after duplicate add: %+v", got)
+	}
+
+	// Remove by index.
+	rec = do(t, h, http.MethodDelete, "/api/watches?index=0", "sekrit", nil)
+	if got := decode(rec); len(got) != 1 || got[0].GroupID != 4 {
+		t.Fatalf("after delete 0: %+v", got)
+	}
+	if rec := do(t, h, http.MethodDelete, "/api/watches?index=9", "sekrit", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("out-of-range delete: code = %d, want 400", rec.Code)
+	}
+	if rec := do(t, h, http.MethodDelete, "/api/watches?index=x", "sekrit", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad index: code = %d, want 400", rec.Code)
+	}
+
+	// Remove many (delta removal used by poll loops): unknown entries ignored.
+	rec = do(t, h, http.MethodPost, "/api/watches/remove", "sekrit", []watch.Watch{w2, w1})
+	if got := decode(rec); len(got) != 0 {
+		t.Fatalf("after remove-many: %+v", got)
 	}
 }
 
@@ -193,7 +226,7 @@ func TestScheduleRoundTrip(t *testing.T) {
 	cfg := schedule.Default()
 	cfg.Enabled = true
 	cfg.Groups = []string{"Grupp 2"}
-	if err := store.SaveSchedule(cfg); err != nil {
+	if err := store.SaveSchedule(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	rec := do(t, h, http.MethodGet, "/api/schedule", "sekrit", nil)
@@ -210,7 +243,7 @@ func TestScheduleRoundTrip(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("put schedule: code = %d body = %s", rec.Code, rec.Body.String())
 	}
-	reloaded, err := store.LoadSchedule()
+	reloaded, err := store.LoadSchedule(context.Background())
 	if err != nil || reloaded.Enabled {
 		t.Fatalf("reloaded = %+v err = %v", reloaded, err)
 	}

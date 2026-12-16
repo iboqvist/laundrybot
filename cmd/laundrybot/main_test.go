@@ -1,11 +1,21 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/iboqvist/laundrybot/internal/aptus"
+	"github.com/iboqvist/laundrybot/internal/notify"
+	"github.com/iboqvist/laundrybot/internal/schedule"
+	"github.com/iboqvist/laundrybot/internal/state"
+	"github.com/iboqvist/laundrybot/internal/watch"
 )
 
 func TestLoadEnvFile(t *testing.T) {
@@ -117,4 +127,67 @@ func TestSaveEnvFilePreservesExtraKeys(t *testing.T) {
 	if strings.Contains(got, "APTUS_USERNAME=old") {
 		t.Fatalf("old credential should be replaced:\n%s", got)
 	}
+}
+
+// fakeAPI satisfies aptus.API for pollLoop tests.
+type fakeAPI struct {
+	aptus.API
+	calendarCalls int
+	calendar      []aptus.DaySlots
+}
+
+func (f *fakeAPI) Login(context.Context) error { return nil }
+func (f *fakeAPI) GetMyBookings(context.Context) ([]aptus.Booking, error) {
+	return nil, nil
+}
+func (f *fakeAPI) GetWeekCalendar(context.Context, int, string) ([]aptus.DaySlots, error) {
+	f.calendarCalls++
+	return f.calendar, nil
+}
+func (f *fakeAPI) BookSlot(context.Context, int, string, int) error { return nil }
+
+// brokenScheduleStore fails LoadSchedule but serves watches.
+type brokenScheduleStore struct {
+	state.Store
+	watches []watch.Watch
+}
+
+func (s brokenScheduleStore) LoadSchedule(context.Context) (schedule.Config, error) {
+	return schedule.Default(), errors.New("corrupt schedule")
+}
+func (s brokenScheduleStore) LoadWatches(context.Context) ([]watch.Watch, error) {
+	return s.watches, nil
+}
+
+// TestPollLoopPollsWatchesWhenScheduleIsBroken guards against a schedule
+// load error short-circuiting the watch pass.
+func TestPollLoopPollsWatchesWhenScheduleIsBroken(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // pollLoop runs one pass, then exits on the cancelled context
+
+	w := watch.Watch{
+		GroupID:    1,
+		GroupName:  "Tvättstuga A - Grupp 1",
+		TargetDate: time.Now().AddDate(0, 0, 2),
+		TimeSlot:   "07:00 - 10:00",
+	}
+	store := brokenScheduleStore{watches: []watch.Watch{w}}
+	client := &fakeAPI{calendar: []aptus.DaySlots{{
+		DayNum: strconv.Itoa(w.TargetDate.Day()),
+		Intervals: []aptus.Interval{{
+			TimeSlot: "07:00 - 10:00",
+			Status:   aptus.StatusUnavailable,
+		}},
+	}}}
+
+	pollLoop(ctx, client, store, icsPath(t), "", notify.Multi{}, false)
+
+	if client.calendarCalls == 0 {
+		t.Fatal("watches were not polled while the schedule was broken")
+	}
+}
+
+func icsPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "bookings.ics")
 }

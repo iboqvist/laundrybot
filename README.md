@@ -122,8 +122,8 @@ Security → Automation.
 
 ## Telegram notifications
 
-laundrybot can message you on Telegram when a watched slot is booked (in
-both the TUI and headless mode). Create a bot with
+laundrybot can message you on Telegram when a watched or auto-booked slot is
+booked (in both the TUI and headless mode). Create a bot with
 [@BotFather](https://t.me/BotFather), send your new bot any message, then
 find your chat id in the `chat.id` field of
 `https://api.telegram.org/bot<token>/getUpdates`. Set both in `config.env`
@@ -180,7 +180,10 @@ The API (all routes under `/api`, all requiring the token):
 | `GET /api/calendar`      | week calendar (`?group_id=&pass_date=`) |
 | `POST /api/book`         | book a slot                             |
 | `POST /api/unbook`       | cancel a booking                        |
-| `GET`/`PUT /api/watches`  | list / replace targeted watches        |
+| `GET /api/watches`       | list targeted watches                   |
+| `POST /api/watches`      | add a watch (returns the new list)      |
+| `DELETE /api/watches`    | remove by index (`?index=`)             |
+| `POST /api/watches/remove` | remove watches by value (used by pollers) |
 | `GET`/`PUT /api/schedule` | read / update the auto-book schedule   |
 
 To use it, set on the client machine:

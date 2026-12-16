@@ -96,6 +96,16 @@ type watchCheckDoneMsg struct {
 type calendarPushDoneMsg struct{ err error }
 type notifyDoneMsg struct{ err error }
 
+// watchesSavedMsg carries the authoritative watch list after an async store
+// mutation (add/remove/prune).
+type watchesSavedMsg struct {
+	watches []watch.Watch
+	err     error
+}
+
+// scheduleSavedMsg reports the result of an async schedule save.
+type scheduleSavedMsg struct{ err error }
+
 // ── Model ─────────────────────────────────────────────────────────────────
 
 type Model struct {
@@ -178,12 +188,12 @@ func New(client aptus.API, store state.Store, icsPath, calendarName string) Mode
 		spinner:      s,
 		loading:      true,
 	}
-	cfg, err := store.LoadSchedule()
+	cfg, err := store.LoadSchedule(context.Background())
 	m.schedule = cfg
 	if err != nil {
 		m.message = errorStyle.Render("Schedule config ignored: " + err.Error())
 	}
-	watches, watchErr := store.LoadWatches()
+	watches, watchErr := store.LoadWatches(context.Background())
 	m.watches = watches
 	if watchErr != nil {
 		m.message = errorStyle.Render("Watch state ignored: " + watchErr.Error())

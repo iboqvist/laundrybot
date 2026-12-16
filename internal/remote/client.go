@@ -141,27 +141,48 @@ func (c *Client) Unbook(ctx context.Context, bookingID int) error {
 	return c.do(ctx, http.MethodPost, "/api/unbook", nil, body, nil)
 }
 
-func (c *Client) LoadWatches() ([]watch.Watch, error) {
+func (c *Client) LoadWatches(ctx context.Context) ([]watch.Watch, error) {
 	var out []watch.Watch
-	if err := c.do(context.Background(), http.MethodGet, "/api/watches", nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/watches", nil, nil, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *Client) SaveWatches(watches []watch.Watch) error {
-	if watches == nil {
-		watches = []watch.Watch{}
+func (c *Client) AddWatch(ctx context.Context, w watch.Watch) ([]watch.Watch, error) {
+	var out []watch.Watch
+	if err := c.do(ctx, http.MethodPost, "/api/watches", nil, w, &out); err != nil {
+		return nil, err
 	}
-	return c.do(context.Background(), http.MethodPut, "/api/watches", nil, watches, nil)
+	return out, nil
 }
 
-func (c *Client) LoadSchedule() (schedule.Config, error) {
+func (c *Client) RemoveWatch(ctx context.Context, index int) ([]watch.Watch, error) {
+	var out []watch.Watch
+	q := url.Values{"index": {fmt.Sprint(index)}}
+	if err := c.do(ctx, http.MethodDelete, "/api/watches", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) RemoveWatches(ctx context.Context, toRemove []watch.Watch) ([]watch.Watch, error) {
+	if toRemove == nil {
+		toRemove = []watch.Watch{}
+	}
+	var out []watch.Watch
+	if err := c.do(ctx, http.MethodPost, "/api/watches/remove", nil, toRemove, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) LoadSchedule(ctx context.Context) (schedule.Config, error) {
 	out := schedule.Default()
-	err := c.do(context.Background(), http.MethodGet, "/api/schedule", nil, nil, &out)
+	err := c.do(ctx, http.MethodGet, "/api/schedule", nil, nil, &out)
 	return out, err
 }
 
-func (c *Client) SaveSchedule(cfg schedule.Config) error {
-	return c.do(context.Background(), http.MethodPut, "/api/schedule", nil, cfg, nil)
+func (c *Client) SaveSchedule(ctx context.Context, cfg schedule.Config) error {
+	return c.do(ctx, http.MethodPut, "/api/schedule", nil, cfg, nil)
 }

@@ -289,8 +289,8 @@ func getWeekCalendarHandler(client aptus.API) server.ToolHandlerFunc {
 }
 
 func getWatchesHandler(store state.Store) server.ToolHandlerFunc {
-	return func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		watches, err := store.LoadWatches()
+	return func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		watches, err := store.LoadWatches(ctx)
 		if err != nil {
 			return mcp.NewToolResultErrorf("load watches: %v", err), nil
 		}
@@ -308,7 +308,7 @@ func getWatchesHandler(store state.Store) server.ToolHandlerFunc {
 }
 
 func addWatchHandler(store state.Store) server.ToolHandlerFunc {
-	return func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		groupID, err := req.RequireInt("group_id")
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
@@ -334,7 +334,7 @@ func addWatchHandler(store state.Store) server.ToolHandlerFunc {
 			GroupID: groupID, GroupName: groupName,
 			TargetDate: targetDate, TimeSlot: timeSlot,
 		}
-		watches, err := store.LoadWatches()
+		watches, err := store.LoadWatches(ctx)
 		if err != nil {
 			return mcp.NewToolResultErrorf("load watches: %v", err), nil
 		}
@@ -343,9 +343,7 @@ func addWatchHandler(store state.Store) server.ToolHandlerFunc {
 				return mcp.NewToolResultError("A watch for this slot already exists."), nil
 			}
 		}
-		watches = append(watches, candidate)
-		watch.Sort(watches)
-		if err := store.SaveWatches(watches); err != nil {
+		if _, err := store.AddWatch(ctx, candidate); err != nil {
 			return mcp.NewToolResultErrorf("save watches: %v", err), nil
 		}
 		return mcp.NewToolResultText("Watch added: " + candidate.Desc()), nil
@@ -353,12 +351,12 @@ func addWatchHandler(store state.Store) server.ToolHandlerFunc {
 }
 
 func removeWatchHandler(store state.Store) server.ToolHandlerFunc {
-	return func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		index, err := req.RequireInt("index")
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		watches, err := store.LoadWatches()
+		watches, err := store.LoadWatches(ctx)
 		if err != nil {
 			return mcp.NewToolResultErrorf("load watches: %v", err), nil
 		}
@@ -366,8 +364,7 @@ func removeWatchHandler(store state.Store) server.ToolHandlerFunc {
 			return mcp.NewToolResultErrorf("invalid watch index %d (have %d watches)", index, len(watches)), nil
 		}
 		removed := watches[index]
-		watches = append(watches[:index], watches[index+1:]...)
-		if err := store.SaveWatches(watches); err != nil {
+		if _, err := store.RemoveWatch(ctx, index); err != nil {
 			return mcp.NewToolResultErrorf("save watches: %v", err), nil
 		}
 		return mcp.NewToolResultText("Removed watch: " + removed.Desc()), nil

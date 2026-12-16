@@ -136,11 +136,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, pollTicker()
 
 	case watchCheckDoneMsg:
+		var removed []watch.Watch
 		if len(msg.bookedDescs) > 0 || msg.expired > 0 {
-			if err := m.store.SaveWatches(msg.remaining); err != nil {
-				m.message = errorStyle.Render("Save watches failed: " + err.Error())
-				return m, nil
-			}
+			removed = watchDiff(m.watches, msg.remaining)
 		}
 		m.watches = msg.remaining
 		switch {
@@ -150,6 +148,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.message = dimStyle.Render(fmt.Sprintf("%d expired watch(es) removed", msg.expired))
 		}
 		var cmds []tea.Cmd
+		if len(removed) > 0 {
+			cmds = append(cmds, m.removeWatches(removed))
+		}
 		if len(msg.bookedDescs) > 0 {
 			cmds = append(cmds, m.fetchBookings(), m.notifyBooked(msg.bookedDescs))
 			if m.screen == screenCalendar {
@@ -159,6 +160,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.checkSchedule())
 		}
 		return m, tea.Batch(cmds...)
+
+	case watchesSavedMsg:
+		if msg.err != nil {
+			m.message = errorStyle.Render("Save watches failed: " + msg.err.Error())
+			return m, nil
+		}
+		m.watches = msg.watches
+		m.clampCursor()
+		m.clampWatchesOffset()
+		return m, nil
+
+	case scheduleSavedMsg:
+		if msg.err != nil {
+			m.message = errorStyle.Render("Save failed: " + msg.err.Error())
+		}
+		return m, nil
 
 	case notifyDoneMsg:
 		if msg.err != nil {
@@ -398,20 +415,19 @@ func (m Model) handleCalendarWatch() (tea.Model, tea.Cmd) {
 	}
 	for i, existing := range m.watches {
 		if existing.Equal(candidate) {
-			m.removeWatch(i)
-			return m, nil
+			return m, m.removeWatch(i)
 		}
 	}
 
 	next := append(append([]watch.Watch(nil), m.watches...), candidate)
 	watch.Sort(next)
-	if err := m.store.SaveWatches(next); err != nil {
-		m.message = errorStyle.Render("Save failed: " + err.Error())
-		return m, nil
-	}
 	m.watches = next
 	m.message = successStyle.Render("Watching: " + candidate.Desc())
-	return m, nil
+	store := m.store
+	return m, func() tea.Msg {
+		watches, err := store.AddWatch(context.Background(), candidate)
+		return watchesSavedMsg{watches: watches, err: err}
+	}
 }
 
 func (m Model) handleWatchesKey(key string) (tea.Model, tea.Cmd) {
@@ -447,8 +463,9 @@ func (m Model) handleWatchesKey(key string) (tea.Model, tea.Cmd) {
 		m.cursor = max(0, len(m.watches)-1)
 		m.clampWatchesOffset()
 	case "enter", "d", "backspace":
-		m.removeWatch(m.cursor)
+		cmd := m.removeWatch(m.cursor)
 		m.clampWatchesOffset()
+		return m, cmd
 	}
 	return m, nil
 }
@@ -620,8 +637,7 @@ func (m Model) handleMainSelect() (tea.Model, tea.Cmd) {
 	watchStart := watchLabelIdx + 1
 	watchEnd := watchStart + watchesShown
 	if m.cursor >= watchStart && m.cursor < watchEnd {
-		m.removeWatch(m.cursor - watchStart)
-		return m, nil
+		return m, m.removeWatch(m.cursor - watchStart)
 	}
 
 	if m.cursor == watchEnd {
@@ -820,26 +836,28 @@ func (m *Model) clearSchedRow() {
 	}
 }
 
-// saveScheduleSettings applies the draft, persists it, and returns to the
-// main menu, running an immediate top-up pass if auto-book is on.
+// saveScheduleSettings applies the draft, persists it in the background, and
+// returns to the main menu, running an immediate top-up pass if auto-book is
+// on.
 func (m Model) saveScheduleSettings() (tea.Model, tea.Cmd) {
-	if err := m.store.SaveSchedule(m.schedDraft); err != nil {
-		m.message = errorStyle.Render("Save failed: " + err.Error())
-		return m, nil
+	draft := m.schedDraft
+	store := m.store
+	save := func() tea.Msg {
+		return scheduleSavedMsg{err: store.SaveSchedule(context.Background(), draft)}
 	}
-	m.schedule = m.schedDraft
+	m.schedule = draft
 	m.screen = screenMain
 	m.cursor = 0
 	if m.schedule.Enabled {
 		if len(m.watches) > 0 {
 			m.message = dimStyle.Render(fmt.Sprintf("Auto-book on; paused for %d targeted watch(es).", len(m.watches)))
-			return m, nil
+			return m, save
 		}
 		m.message = dimStyle.Render("Auto-book on: " + m.schedule.Summary())
-		return m, m.checkSchedule()
+		return m, tea.Batch(save, m.checkSchedule())
 	}
 	m.message = dimStyle.Render("Auto-book off.")
-	return m, nil
+	return m, save
 }
 
 // adjustClock steps a "HH:MM" bound by hours, starting from def when unset.
@@ -871,20 +889,51 @@ func (m *Model) confirmCancelBooking(bk aptus.Booking) {
 	}
 }
 
-func (m *Model) removeWatch(index int) {
+// removeWatch removes the watch at index optimistically and persists the
+// removal in the background. The returned command delivers the server/file
+// state via watchesSavedMsg.
+func (m *Model) removeWatch(index int) tea.Cmd {
 	if index < 0 || index >= len(m.watches) {
-		return
+		return nil
 	}
 	removed := m.watches[index]
 	next := append([]watch.Watch(nil), m.watches[:index]...)
 	next = append(next, m.watches[index+1:]...)
-	if err := m.store.SaveWatches(next); err != nil {
-		m.message = errorStyle.Render("Save failed: " + err.Error())
-		return
-	}
 	m.watches = next
 	m.message = dimStyle.Render("Removed watch: " + removed.Desc())
 	m.clampCursor()
+	store := m.store
+	return func() tea.Msg {
+		watches, err := store.RemoveWatch(context.Background(), index)
+		return watchesSavedMsg{watches: watches, err: err}
+	}
+}
+
+// removeWatches persists the removal of resolved watches in the background.
+func (m Model) removeWatches(toRemove []watch.Watch) tea.Cmd {
+	store := m.store
+	return func() tea.Msg {
+		watches, err := store.RemoveWatches(context.Background(), toRemove)
+		return watchesSavedMsg{watches: watches, err: err}
+	}
+}
+
+// watchDiff returns the watches in before that are not in after.
+func watchDiff(before, after []watch.Watch) []watch.Watch {
+	var removed []watch.Watch
+	for _, b := range before {
+		found := false
+		for _, a := range after {
+			if a.Equal(b) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			removed = append(removed, b)
+		}
+	}
+	return removed
 }
 
 func (m Model) activeBookings() []aptus.Booking {

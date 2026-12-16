@@ -8,6 +8,7 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,7 +42,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/book", s.handleBook)
 	mux.HandleFunc("POST /api/unbook", s.handleUnbook)
 	mux.HandleFunc("GET /api/watches", s.handleGetWatches)
-	mux.HandleFunc("PUT /api/watches", s.handlePutWatches)
+	mux.HandleFunc("POST /api/watches", s.handleAddWatch)
+	mux.HandleFunc("DELETE /api/watches", s.handleRemoveWatch)
+	mux.HandleFunc("POST /api/watches/remove", s.handleRemoveWatches)
 	mux.HandleFunc("GET /api/schedule", s.handleGetSchedule)
 	mux.HandleFunc("PUT /api/schedule", s.handlePutSchedule)
 	return s.auth(mux)
@@ -150,33 +153,70 @@ func (s *Server) handleUnbook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleGetWatches(w http.ResponseWriter, _ *http.Request) {
-	watches, err := s.store.LoadWatches()
+func (s *Server) handleGetWatches(w http.ResponseWriter, r *http.Request) {
+	watches, err := s.store.LoadWatches(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	writeWatches(w, watches)
+}
+
+func (s *Server) handleAddWatch(w http.ResponseWriter, r *http.Request) {
+	var w0 watch.Watch
+	if err := json.NewDecoder(r.Body).Decode(&w0); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	watches, err := s.store.AddWatch(r.Context(), w0)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeWatches(w, watches)
+}
+
+func (s *Server) handleRemoveWatch(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.Atoi(r.URL.Query().Get("index"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid index")
+		return
+	}
+	watches, err := s.store.RemoveWatch(r.Context(), index)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, state.ErrNoSuchWatch) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeWatches(w, watches)
+}
+
+func (s *Server) handleRemoveWatches(w http.ResponseWriter, r *http.Request) {
+	var toRemove []watch.Watch
+	if err := json.NewDecoder(r.Body).Decode(&toRemove); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	watches, err := s.store.RemoveWatches(r.Context(), toRemove)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeWatches(w, watches)
+}
+
+func writeWatches(w http.ResponseWriter, watches []watch.Watch) {
 	if watches == nil {
 		watches = []watch.Watch{}
 	}
 	writeJSON(w, http.StatusOK, watches)
 }
 
-func (s *Server) handlePutWatches(w http.ResponseWriter, r *http.Request) {
-	var watches []watch.Watch
-	if err := json.NewDecoder(r.Body).Decode(&watches); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
-	}
-	if err := s.store.SaveWatches(watches); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleGetSchedule(w http.ResponseWriter, _ *http.Request) {
-	cfg, err := s.store.LoadSchedule()
+func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.LoadSchedule(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -194,7 +234,7 @@ func (s *Server) handlePutSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid schedule: "+err.Error())
 		return
 	}
-	if err := s.store.SaveSchedule(cfg); err != nil {
+	if err := s.store.SaveSchedule(r.Context(), cfg); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
