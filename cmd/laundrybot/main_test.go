@@ -180,7 +180,7 @@ func TestPollLoopPollsWatchesWhenScheduleIsBroken(t *testing.T) {
 		}},
 	}}}
 
-	pollLoop(ctx, client, store, icsPath(t), "", notify.Multi{}, false)
+	pollLoop(ctx, app{client: client, store: store, icsPath: icsPath(t), notifier: notify.Multi{}}, false)
 
 	if client.calendarCalls == 0 {
 		t.Fatal("watches were not polled while the schedule was broken")

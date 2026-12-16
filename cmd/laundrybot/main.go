@@ -85,20 +85,36 @@ func main() {
 	// plus config-dir files). reauth is non-nil only in local mode, where a
 	// failed login can be fixed by re-prompting for credentials.
 	client, store, reauth := setupClient(envPath)
+	a := app{
+		client:       client,
+		store:        store,
+		icsPath:      icsPath,
+		calendarName: calendarName,
+		notifier:     notifier,
+	}
 
 	switch {
 	case *serve:
 		if reauth == nil {
 			fatal("--serve conflicts with LAUNDRYBOT_SERVER (that is a client setting)")
 		}
-		runServe(client, store, icsPath, calendarName, notifier)
+		runServe(a)
 	case *headless:
-		runWatch(client, store, icsPath, calendarName, notifier)
+		runWatch(a)
 	default:
-		if err := runTUI(client, store, icsPath, calendarName, notifier, reauth); err != nil {
+		if err := runTUI(a, reauth); err != nil {
 			fatal("%v", err)
 		}
 	}
+}
+
+// app bundles the long-lived collaborators every run mode needs.
+type app struct {
+	client       aptus.API
+	store        state.Store
+	icsPath      string
+	calendarName string
+	notifier     notify.Notifier
 }
 
 // setupClient returns the portal-facing client and the watch/schedule store.
@@ -148,9 +164,9 @@ func setupClient(envPath string) (client aptus.API, store state.Store, reauth fu
 		reauth
 }
 
-func runTUI(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier, reauth func() aptus.API) error {
+func runTUI(a app, reauth func() aptus.API) error {
 	for {
-		model := tui.New(client, store, icsPath, calendarName).WithNotifier(notifier)
+		model := tui.New(a.client, a.store, a.icsPath, a.calendarName).WithNotifier(a.notifier)
 
 		final, err := tea.NewProgram(model).Run()
 		if err != nil {
@@ -167,21 +183,21 @@ func runTUI(client aptus.API, store state.Store, icsPath, calendarName string, n
 			// fix it outside the TUI. Credentials cannot be re-prompted.
 			return errors.New("fix LAUNDRYBOT_SERVER / LAUNDRYBOT_SERVER_TOKEN and retry")
 		}
-		client = reauth()
+		a.client = reauth()
 	}
 }
 
 // runWatch runs one headless polling pass loop. It exits after all watches
 // resolve when Auto-book is off; with Auto-book enabled it keeps running.
-func runWatch(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier) {
+func runWatch(a app) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sched, err := store.LoadSchedule(ctx)
+	sched, err := a.store.LoadSchedule(ctx)
 	if err != nil {
 		fatal("load schedule: %v", err)
 	}
-	watches, err := store.LoadWatches(ctx)
+	watches, err := a.store.LoadWatches(ctx)
 	if err != nil {
 		fatal("load watches: %v", err)
 	}
@@ -191,7 +207,7 @@ func runWatch(client aptus.API, store state.Store, icsPath, calendarName string,
 	}
 
 	fmt.Println("Logging in...")
-	if err := client.Login(ctx); err != nil {
+	if err := a.client.Login(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
@@ -199,16 +215,16 @@ func runWatch(client aptus.API, store state.Store, icsPath, calendarName string,
 	}
 
 	fmt.Println("Polling every 30s.")
-	printStatus(watches, sched, notifier)
+	printStatus(watches, sched, a.notifier)
 	fmt.Println()
 
-	pollLoop(ctx, client, store, icsPath, calendarName, notifier, true)
+	pollLoop(ctx, a, true)
 }
 
 // runServe exposes the HTTP API and keeps polling watches/auto-book in the
 // background. Unlike pure --watch it stays up even with nothing to monitor,
 // so clients can add watches or enable the schedule at any time.
-func runServe(client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier) {
+func runServe(a app) {
 	token := os.Getenv("LAUNDRYBOT_SERVER_TOKEN")
 	if token == "" {
 		fatal("LAUNDRYBOT_SERVER_TOKEN must be set (clients authenticate with it as a bearer token)")
@@ -221,9 +237,9 @@ func runServe(client aptus.API, store state.Store, icsPath, calendarName string,
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go pollLoop(ctx, client, store, icsPath, calendarName, notifier, false)
+	go pollLoop(ctx, a, false)
 
-	srv := &http.Server{Addr: addr, Handler: api.New(client, store, token).Handler()}
+	srv := &http.Server{Addr: addr, Handler: api.New(a.client, a.store, token).Handler()}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -257,21 +273,21 @@ func printStatus(watches []watch.Watch, sched schedule.Config, notifier notify.N
 // (re)read from the store each pass, so watches added or a schedule enabled
 // by a client (or by editing the files) take effect within one poll.
 // exitWhenIdle ends the loop once nothing is left to monitor.
-func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath, calendarName string, notifier notify.Notifier, exitWhenIdle bool) {
+func pollLoop(ctx context.Context, a app, exitWhenIdle bool) {
 	// exportCalendar mirrors bookings to the .ics file and, when configured,
 	// into Calendar.app — on the first call, then only when content changed.
 	pushed := false
 	exportCalendar := func(bookings []aptus.Booking) {
-		changed, err := ical.Write(icsPath, bookings, time.Now())
+		changed, err := ical.Write(a.icsPath, bookings, time.Now())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: could not write %s: %v\n", icsPath, err)
+			fmt.Fprintf(os.Stderr, "Warning: could not write %s: %v\n", a.icsPath, err)
 			return
 		}
-		if calendarName == "" || (!changed && pushed) {
+		if a.calendarName == "" || (!changed && pushed) {
 			return
 		}
 		pushed = true
-		if err := ical.Push(ctx, calendarName, bookings, time.Now()); err != nil {
+		if err := ical.Push(ctx, a.calendarName, bookings, time.Now()); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: calendar push failed: %v\n", err)
 		}
 	}
@@ -282,15 +298,15 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 		now := time.Now()
 		ts := now.Format("15:04:05")
 
-		watches, watchErr := store.LoadWatches(ctx)
-		sched, schedErr := store.LoadSchedule(ctx)
+		watches, watchErr := a.store.LoadWatches(ctx)
+		sched, schedErr := a.store.LoadSchedule(ctx)
 
 		bookedAny := false
 		switch {
 		case watchErr != nil:
 			fmt.Fprintf(os.Stderr, "[%s] load watches: %v\n", ts, watchErr)
 		case len(watches) > 0:
-			result := watch.RunPass(ctx, client, watches, now)
+			result := watch.RunPass(ctx, a.client, watches, now)
 			if len(result.Booked) > 0 || result.Expired > 0 {
 				// Remove resolved watches by identity (delta) rather than
 				// overwriting the list, so a watch added concurrently by a
@@ -301,14 +317,14 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 						toRemove = append(toRemove, w)
 					}
 				}
-				if _, err := store.RemoveWatches(ctx, toRemove); err != nil {
+				if _, err := a.store.RemoveWatches(ctx, toRemove); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: could not save watches: %v\n", err)
 				}
 			}
 			for _, w := range result.Booked {
 				bookedAny = true
 				fmt.Printf("\a[%s] ✓ Watched slot booked: %s\n", ts, w.Desc())
-				if err := notifier.Send(ctx, "Watched slot booked: "+w.Desc()); err != nil {
+				if err := a.notifier.Send(ctx, "Watched slot booked: "+w.Desc()); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: notification failed: %v\n", err)
 				}
 			}
@@ -320,14 +336,14 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 			// config must not stop watches from being polled.
 			fmt.Fprintf(os.Stderr, "[%s] load schedule: %v\n", ts, schedErr)
 		case sched.Enabled:
-			booked, err := schedule.RunPass(ctx, client, sched, now)
+			booked, err := schedule.RunPass(ctx, a.client, sched, now)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				fmt.Fprintf(os.Stderr, "[%s] auto-book pass failed: %v\n", ts, err)
 			}
 			for _, b := range booked {
 				bookedAny = true
 				fmt.Printf("\a[%s] ✓ Auto-booked: %s\n", ts, b.Desc())
-				if err := notifier.Send(ctx, "Auto-booked: "+b.Desc()); err != nil {
+				if err := a.notifier.Send(ctx, "Auto-booked: "+b.Desc()); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: notification failed: %v\n", err)
 				}
 			}
@@ -338,7 +354,7 @@ func pollLoop(ctx context.Context, client aptus.API, store state.Store, icsPath,
 		// (and subsequent syncs after a successful booking) so Calendar can
 		// never gate auto-booking at startup.
 		if firstPass || bookedAny {
-			if bookings, err := client.GetMyBookings(ctx); err == nil {
+			if bookings, err := a.client.GetMyBookings(ctx); err == nil {
 				exportCalendar(bookings)
 			}
 		}

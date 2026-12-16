@@ -50,13 +50,13 @@ func (t Telegram) Send(ctx context.Context, text string) error {
 	endpoint := strings.TrimRight(base, "/") + "/bot" + t.Token + "/sendMessage"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return t.redact(err)
+		return redact(err, "telegram", t.Token)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return t.redact(err)
+		return redact(err, "telegram", t.Token)
 	}
 	defer resp.Body.Close()
 
@@ -73,10 +73,4 @@ func (t Telegram) Send(ctx context.Context, text string) error {
 		return fmt.Errorf("telegram: HTTP %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// redact strips the bot token from transport errors, which embed the full
-// request URL.
-func (t Telegram) redact(err error) error {
-	return fmt.Errorf("telegram: %s", strings.ReplaceAll(err.Error(), t.Token, "<token>"))
 }
