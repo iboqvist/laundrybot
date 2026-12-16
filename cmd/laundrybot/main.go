@@ -231,7 +231,10 @@ func runServe(a app) {
 	}
 	addr := os.Getenv("LAUNDRYBOT_LISTEN")
 	if addr == "" {
-		addr = ":8080"
+		// Loopback by default: the API speaks plaintext HTTP, so exposing it
+		// should be a deliberate choice (e.g. LAUNDRYBOT_LISTEN=:8080 inside
+		// a container network behind a TLS-terminating reverse proxy).
+		addr = "127.0.0.1:8080"
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -239,7 +242,14 @@ func runServe(a app) {
 
 	go pollLoop(ctx, a, false)
 
-	srv := &http.Server{Addr: addr, Handler: api.New(a.client, a.store, token).Handler()}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           api.New(a.client, a.store, token).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

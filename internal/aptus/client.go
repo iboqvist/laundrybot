@@ -154,6 +154,19 @@ func NewClient(baseURL, username, password string) *Client {
 	}
 }
 
+// clean trims portal-scraped text and strips control characters (including
+// ANSI/OSC escape sequences) so untrusted portal content can never inject
+// terminal control sequences when displayed by the TUI.
+func clean(s string) string {
+	s = strings.TrimSpace(s)
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func (c *Client) newRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
@@ -341,13 +354,13 @@ func (c *Client) GetMyBookings(ctx context.Context) ([]Booking, error) {
 		}
 
 		b := Booking{
-			TimeSlot:  strings.TrimSpace(divs.Eq(0).Text()),
-			DateStr:   strings.TrimSpace(divs.Eq(1).Text()),
-			Group:     strings.TrimSpace(divs.Eq(3).Text()),
+			TimeSlot:  clean(divs.Eq(0).Text()),
+			DateStr:   clean(divs.Eq(1).Text()),
+			Group:     clean(divs.Eq(3).Text()),
 			IsHistory: isHistory,
 		}
 		if divs.Length() > 4 {
-			b.Location = strings.TrimSpace(divs.Eq(4).Text())
+			b.Location = clean(divs.Eq(4).Text())
 		}
 
 		if btn := card.Find("button.unbookButton"); btn.Length() > 0 {
@@ -385,12 +398,12 @@ func (c *Client) GetFirstAvailable(ctx context.Context, count int) ([]AvailableS
 		}
 
 		s := AvailableSlot{
-			TimeSlot: strings.TrimSpace(divs.Eq(0).Text()),
-			DateStr:  strings.TrimSpace(divs.Eq(1).Text()),
+			TimeSlot: clean(divs.Eq(0).Text()),
+			DateStr:  clean(divs.Eq(1).Text()),
 		}
 
 		divs.Each(func(_ int, d *goquery.Selection) {
-			text := strings.TrimSpace(d.Text())
+			text := clean(d.Text())
 			switch {
 			case strings.HasPrefix(text, "Grupp"):
 				s.Group = text
@@ -415,10 +428,11 @@ func (c *Client) GetFirstAvailable(ctx context.Context, count int) ([]AvailableS
 }
 
 func (c *Client) GetWeekCalendar(ctx context.Context, bookingGroupID int, passDate string) ([]DaySlots, error) {
-	path := fmt.Sprintf("/CustomerBooking/BookingCalendar?bookingGroupId=%d", bookingGroupID)
+	q := url.Values{"bookingGroupId": {strconv.Itoa(bookingGroupID)}}
 	if passDate != "" {
-		path += "&passDate=" + passDate
+		q.Set("passDate", passDate)
 	}
+	path := "/CustomerBooking/BookingCalendar?" + q.Encode()
 
 	doc, err := c.getDoc(ctx, path)
 	if err != nil {
@@ -427,8 +441,8 @@ func (c *Client) GetWeekCalendar(ctx context.Context, bookingGroupID int, passDa
 
 	var days []DaySlots
 	doc.Find(".dayColumn").Each(func(_ int, col *goquery.Selection) {
-		weekday := strings.TrimSpace(col.Find(".weekDay").First().Text())
-		dayNum := strings.TrimSpace(col.Find(".dayOfMonth").First().Text())
+		weekday := clean(col.Find(".weekDay").First().Text())
+		dayNum := clean(col.Find(".dayOfMonth").First().Text())
 		if weekday == "" || dayNum == "" {
 			return
 		}
@@ -436,7 +450,7 @@ func (c *Client) GetWeekCalendar(ctx context.Context, bookingGroupID int, passDa
 		day := DaySlots{Weekday: weekday, DayNum: dayNum}
 		col.Find(".interval").Each(func(_ int, interval *goquery.Selection) {
 			classes, _ := interval.Attr("class")
-			timeText := strings.TrimSpace(interval.Find("div").First().Text())
+			timeText := clean(interval.Find("div").First().Text())
 			timeMatch := timeRe.FindString(timeText)
 			if timeMatch == "" {
 				timeMatch = timeText
@@ -498,9 +512,12 @@ func (c *Client) BookSlot(ctx context.Context, passNo int, passDate string, book
 		return fmt.Errorf("already at max %d upcoming bookings", MaxActiveBookings)
 	}
 
-	u := fmt.Sprintf("%s/CustomerBooking/Book?passNo=%d&passDate=%s&bookingGroupId=%d",
-		c.baseURL, passNo, passDate, bookingGroupID)
-	resp, err := c.getAuthed(ctx, u)
+	q := url.Values{
+		"passNo":         {strconv.Itoa(passNo)},
+		"passDate":       {passDate},
+		"bookingGroupId": {strconv.Itoa(bookingGroupID)},
+	}
+	resp, err := c.getAuthed(ctx, c.baseURL+"/CustomerBooking/Book?"+q.Encode())
 	if err != nil {
 		return err
 	}
@@ -557,7 +574,7 @@ func checkBookingResponse(resp *http.Response, action string) error {
 	if err != nil {
 		return nil
 	}
-	if msg := strings.TrimSpace(doc.Find(".validation-summary-errors li, .alert-danger").First().Text()); msg != "" {
+	if msg := clean(doc.Find(".validation-summary-errors li, .alert-danger").First().Text()); msg != "" {
 		return fmt.Errorf("%s", msg)
 	}
 	return nil

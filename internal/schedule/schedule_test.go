@@ -340,3 +340,24 @@ func TestLoadRejectsBadConfig(t *testing.T) {
 		t.Fatal("expected error for unknown weekday")
 	}
 }
+
+func TestValidateBounds(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"targetBookings above portal limit", func(c *Config) { c.TargetBookings = aptus.MaxActiveBookings + 1 }},
+		{"targetBookings zero", func(c *Config) { c.TargetBookings = 0 }},
+		{"spacingDays negative", func(c *Config) { c.SpacingDays = -1 }},
+		{"spacingDays huge", func(c *Config) { c.SpacingDays = 100000 }},
+		{"searchDays negative", func(c *Config) { c.SearchDays = -1 }},
+		{"searchDays huge", func(c *Config) { c.SearchDays = 100000000 }},
+	}
+	for _, tc := range cases {
+		c := Default()
+		tc.mutate(&c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: Validate accepted %+v", tc.name, c)
+		}
+	}
+}

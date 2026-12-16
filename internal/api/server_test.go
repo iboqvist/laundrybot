@@ -262,4 +262,11 @@ func TestPutScheduleRejectsInvalidConfig(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &e) != nil || !strings.Contains(e.Error, "invalid schedule") {
 		t.Fatalf("body = %s", rec.Body.String())
 	}
+
+	// An unbounded searchDays would wedge the poll loop in portal requests.
+	rec = do(t, h, http.MethodPut, "/api/schedule", "sekrit",
+		map[string]any{"targetBookings": 1, "spacingDays": 3, "searchDays": 100000000})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("huge searchDays: code = %d, want 400", rec.Code)
+	}
 }

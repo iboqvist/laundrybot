@@ -166,8 +166,13 @@ clients. Clients authenticate with a bearer token:
 
 ```bash
 export LAUNDRYBOT_SERVER_TOKEN=$(openssl rand -hex 32)
-laundrybot --serve   # listens on $LAUNDRYBOT_LISTEN, default :8080
+laundrybot --serve   # listens on $LAUNDRYBOT_LISTEN, default 127.0.0.1:8080
 ```
+
+The API speaks plaintext HTTP and binds to loopback by default. To serve
+remote clients, put it behind a TLS-terminating reverse proxy (e.g. Caddy)
+and set `LAUNDRYBOT_LISTEN=:8080` only on an internal or container network —
+never expose the plaintext listener directly.
 
 The API (all routes under `/api`, all requiring the token):
 
@@ -213,6 +218,7 @@ bind-mounted config directory:
 docker build -t localhost/laundrybot:latest .
 docker run -d --restart always \
   -v /srv/laundrybot/data:/config \
+  -e LAUNDRYBOT_LISTEN=:8080 \
   -e HTTPS_PROXY=http://proxy:8080 \
   localhost/laundrybot:latest
 ```

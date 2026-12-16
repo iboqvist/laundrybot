@@ -169,3 +169,17 @@ func TestBookingTimes(t *testing.T) {
 		t.Fatalf("midnight-crossing end wrong: %v", end)
 	}
 }
+
+func TestCleanStripsControlSequences(t *testing.T) {
+	in := " Grupp 1\x1b]0;title\x07\x1b[2J\x9b31m "
+	got := clean(in)
+	for _, r := range got {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			t.Fatalf("clean left control char %q in %q", r, got)
+		}
+	}
+	// Non-breaking space (used in portal time slots) must survive.
+	if nbsp := clean("07:00\u00a0-\u00a010:00"); nbsp != "07:00\u00a0-\u00a010:00" {
+		t.Errorf("clean mangled NBSP: %q", nbsp)
+	}
+}

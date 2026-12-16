@@ -108,12 +108,22 @@ func Save(path string, cfg Config) error {
 	return os.Rename(tmp, path)
 }
 
+// Validation bounds: generous enough for any real deployment, small enough
+// that a bad config cannot wedge the poll loop or flood the portal.
+const (
+	maxSpacingDays = 365
+	maxSearchDays  = 365
+)
+
 func (c Config) Validate() error {
-	if c.TargetBookings < 1 {
-		return fmt.Errorf("targetBookings must be at least 1")
+	if c.TargetBookings < 1 || c.TargetBookings > aptus.MaxActiveBookings {
+		return fmt.Errorf("targetBookings must be between 1 and %d", aptus.MaxActiveBookings)
 	}
-	if c.SpacingDays < 0 {
-		return fmt.Errorf("spacingDays must not be negative")
+	if c.SpacingDays < 0 || c.SpacingDays > maxSpacingDays {
+		return fmt.Errorf("spacingDays must be between 0 and %d", maxSpacingDays)
+	}
+	if c.SearchDays < 0 || c.SearchDays > maxSearchDays {
+		return fmt.Errorf("searchDays must be between 0 and %d (0 means default)", maxSearchDays)
 	}
 	for _, d := range c.Weekdays {
 		if _, ok := parseWeekday(d); !ok {
