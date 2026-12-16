@@ -106,6 +106,22 @@ type BookingGroup struct {
 	Name string
 }
 
+// API is the portal-facing surface the rest of laundrybot consumes. Both
+// *Client (direct portal access) and the remote client (a laundrybot server
+// instance, see internal/remote) implement it, so the TUI and MCP server can
+// run as thin clients against a server instead.
+type API interface {
+	Login(ctx context.Context) error
+	GetMyBookings(ctx context.Context) ([]Booking, error)
+	GetFirstAvailable(ctx context.Context, count int) ([]AvailableSlot, error)
+	GetBookingGroups(ctx context.Context) ([]BookingGroup, error)
+	GetWeekCalendar(ctx context.Context, bookingGroupID int, passDate string) ([]DaySlots, error)
+	BookSlot(ctx context.Context, passNo int, passDate string, bookingGroupID int) error
+	Unbook(ctx context.Context, bookingID int) error
+}
+
+var _ API = (*Client)(nil)
+
 // Client is a session-bound API wrapper. It is safe for concurrent use.
 type Client struct {
 	baseURL  string

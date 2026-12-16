@@ -37,6 +37,7 @@ func TestFilePaths(t *testing.T) {
 	}{
 		{"EnvPath", EnvPath, "config.env"},
 		{"SchedulePath", SchedulePath, "schedule.json"},
+		{"WatchesPath", WatchesPath, "watches.json"},
 		{"IcsPath", IcsPath, "bookings.ics"},
 	} {
 		got, err := tt.fn()

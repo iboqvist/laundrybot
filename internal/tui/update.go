@@ -10,6 +10,7 @@ import (
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
 	"github.com/iboqvist/laundrybot/internal/schedule"
+	"github.com/iboqvist/laundrybot/internal/watch"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -19,6 +20,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.windowH = msg.Height
+		m.clampWatchesOffset()
 		return m, nil
 
 	case tea.KeyMsg:
@@ -35,7 +37,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.LoginErr = msg.err
 			return m, tea.Quit
 		}
-		return m, m.fetchBookings()
+		cmds := []tea.Cmd{m.fetchBookings()}
+		if len(m.watches) > 0 {
+			cmds = append(cmds, m.checkWatches())
+		} else if m.schedule.Enabled {
+			// Automation starts only after login succeeds; Bubble Tea batches
+			// commands concurrently, so starting it in Init races authentication.
+			cmds = append(cmds, m.checkSchedule())
+		}
+		return m, tea.Batch(cmds...)
 
 	case bookingsFetchedMsg:
 		m.loading = false
@@ -79,6 +89,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.message = ""
 		}
 		m.cursor = 0
+		if m.screen == screenCalendar && len(m.groups) > 0 {
+			m.loading = true
+			return m, m.fetchCalendar()
+		}
 		return m, nil
 
 	case calendarFetchedMsg:
@@ -111,12 +125,46 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case pollTickMsg:
-		// Perpetual loop started in Init; runs the schedule pass only while
-		// auto-book is on.
+		// Exact watches have priority over the broad schedule. This leaves
+		// booking capacity available for a watched slot when it frees up.
+		if len(m.watches) > 0 {
+			return m, tea.Batch(m.checkWatches(), pollTicker())
+		}
 		if m.schedule.Enabled {
 			return m, tea.Batch(m.checkSchedule(), pollTicker())
 		}
 		return m, pollTicker()
+
+	case watchCheckDoneMsg:
+		if len(msg.bookedDescs) > 0 || msg.expired > 0 {
+			if err := m.store.SaveWatches(msg.remaining); err != nil {
+				m.message = errorStyle.Render("Save watches failed: " + err.Error())
+				return m, nil
+			}
+		}
+		m.watches = msg.remaining
+		switch {
+		case len(msg.bookedDescs) > 0:
+			m.message = successStyle.Render("\a🎉 Watched slot booked: " + strings.Join(msg.bookedDescs, ", "))
+		case msg.expired > 0:
+			m.message = dimStyle.Render(fmt.Sprintf("%d expired watch(es) removed", msg.expired))
+		}
+		var cmds []tea.Cmd
+		if len(msg.bookedDescs) > 0 {
+			cmds = append(cmds, m.fetchBookings(), m.notifyBooked(msg.bookedDescs))
+			if m.screen == screenCalendar {
+				cmds = append(cmds, m.fetchCalendar())
+			}
+		} else if len(m.watches) == 0 && m.schedule.Enabled {
+			cmds = append(cmds, m.checkSchedule())
+		}
+		return m, tea.Batch(cmds...)
+
+	case notifyDoneMsg:
+		if msg.err != nil {
+			m.message = errorStyle.Render("Notification failed: " + msg.err.Error())
+		}
+		return m, nil
 
 	case scheduleCheckDoneMsg:
 		if msg.err != nil || len(msg.bookedDescs) == 0 {
@@ -143,6 +191,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // applyCalendarTargets resolves the row/column targets queued before a fetch.
 func (m *Model) applyCalendarTargets() {
+	if m.calJumpToNow {
+		m.calJumpToNow = false
+		now := time.Now()
+		if col := m.calTodayCol(now); col >= 0 {
+			m.calCol = col
+			m.calRow = m.calNowRow(col, now)
+			m.calColTarget = 0
+			m.calRowTarget = -1
+			return
+		}
+	}
 	if m.calRowTarget >= 0 {
 		m.calRow = m.calRowTarget
 	} else {
@@ -182,6 +241,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleCalendarKey(key)
 	case screenSchedSettings:
 		return m.handleSchedSettingsKey(key)
+	case screenWatches:
+		return m.handleWatchesKey(key)
 	}
 
 	switch key {
@@ -237,7 +298,7 @@ func (m Model) handleCalendarKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "esc":
-		m.screen = screenGroupPicker
+		m.screen = screenMain
 		m.cursor = 0
 		m.message = ""
 		return m, nil
@@ -297,6 +358,15 @@ func (m Model) handleCalendarKey(key string) (tea.Model, tea.Cmd) {
 			return m, m.fetchCalendar()
 		}
 
+	case "w":
+		return m.handleCalendarWatch()
+
+	case "t":
+		m.calPassDate = ""
+		m.calJumpToNow = true
+		m.loading = true
+		return m, m.fetchCalendar()
+
 	case "r":
 		if !m.loading {
 			m.loading = true
@@ -304,6 +374,110 @@ func (m Model) handleCalendarKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m Model) handleCalendarWatch() (tea.Model, tea.Cmd) {
+	if m.calCol >= len(m.days) || m.calRow >= len(m.days[m.calCol].Intervals) {
+		return m, nil
+	}
+	interval := m.days[m.calCol].Intervals[m.calRow]
+	if interval.Status == aptus.StatusFree || interval.Status == aptus.StatusBooked {
+		m.message = dimStyle.Render("This slot is already available or yours.")
+		return m, nil
+	}
+	if m.calGroupIdx >= len(m.groups) {
+		return m, nil
+	}
+
+	group := m.groups[m.calGroupIdx]
+	candidate := watch.Watch{
+		GroupID:    group.ID,
+		GroupName:  group.Name,
+		TargetDate: m.calCellDate(m.calCol),
+		TimeSlot:   interval.TimeSlot,
+	}
+	for i, existing := range m.watches {
+		if existing.Equal(candidate) {
+			m.removeWatch(i)
+			return m, nil
+		}
+	}
+
+	next := append(append([]watch.Watch(nil), m.watches...), candidate)
+	watch.Sort(next)
+	if err := m.store.SaveWatches(next); err != nil {
+		m.message = errorStyle.Render("Save failed: " + err.Error())
+		return m, nil
+	}
+	m.watches = next
+	m.message = successStyle.Render("Watching: " + candidate.Desc())
+	return m, nil
+}
+
+func (m Model) handleWatchesKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "ctrl+c", "q", "esc":
+		m.screen = screenMain
+		m.cursor = 0
+		m.watchesOffset = 0
+		m.message = ""
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		m.clampWatchesOffset()
+	case "down", "j":
+		m.cursor++
+		m.clampCursor()
+		m.clampWatchesOffset()
+	case "pgup":
+		m.cursor -= m.watchesPageSize()
+		if m.cursor < 0 {
+			m.cursor = 0
+		}
+		m.clampWatchesOffset()
+	case "pgdown":
+		m.cursor += m.watchesPageSize()
+		m.clampCursor()
+		m.clampWatchesOffset()
+	case "home", "g":
+		m.cursor = 0
+		m.clampWatchesOffset()
+	case "end", "G":
+		m.cursor = max(0, len(m.watches)-1)
+		m.clampWatchesOffset()
+	case "enter", "d", "backspace":
+		m.removeWatch(m.cursor)
+		m.clampWatchesOffset()
+	}
+	return m, nil
+}
+
+func (m Model) watchesPageSize() int {
+	const (
+		chrome   = 8
+		fallback = 20
+	)
+	if m.windowH <= 0 {
+		return fallback
+	}
+	return max(3, m.windowH-chrome)
+}
+
+func (m *Model) clampWatchesOffset() {
+	if len(m.watches) == 0 {
+		m.watchesOffset = 0
+		return
+	}
+	page := m.watchesPageSize()
+	m.watchesOffset = min(m.watchesOffset, max(0, len(m.watches)-page))
+	m.watchesOffset = max(0, m.watchesOffset)
+	if m.cursor < m.watchesOffset {
+		m.watchesOffset = m.cursor
+	}
+	if m.cursor >= m.watchesOffset+page {
+		m.watchesOffset = m.cursor - page + 1
+	}
 }
 
 func (m Model) calNumRows() int {
@@ -369,10 +543,10 @@ func (m Model) maxCursor() int {
 		return len(m.slots)
 	case screenManageBookings:
 		return len(m.activeBookings())
-	case screenGroupPicker:
-		return len(m.groups)
 	case screenSchedSettings:
 		return len(m.schedRows())
+	case screenWatches:
+		return len(m.watches)
 	}
 	return 0
 }
@@ -400,17 +574,6 @@ func (m Model) handleSelect() (tea.Model, tea.Cmd) {
 		if m.cursor < len(active) {
 			m.confirmCancelBooking(active[m.cursor])
 		}
-
-	case screenGroupPicker:
-		if m.cursor < len(m.groups) {
-			m.calGroupIdx = m.cursor
-			m.calPassDate = ""
-			m.screen = screenCalendar
-			m.calRow = 0
-			m.calCol = 0
-			m.loading = true
-			return m, m.fetchCalendar()
-		}
 	}
 	return m, nil
 }
@@ -418,15 +581,13 @@ func (m Model) handleSelect() (tea.Model, tea.Cmd) {
 func (m Model) handleMainSelect() (tea.Model, tea.Cmd) {
 	active := m.activeBookings()
 	bookingsShown := min(len(active), mainMenuPreviewLimit)
+	watchesShown := min(len(m.watches), mainMenuPreviewLimit)
 	const navItems = 3 // browse, slots, bookings label
 
 	if m.cursor < navItems {
 		switch m.cursor {
 		case 0:
-			m.screen = screenGroupPicker
-			m.cursor = 0
-			m.loading = true
-			return m, m.fetchGroups()
+			return m.openCalendar()
 		case 1:
 			m.screen = screenFirstAvailable
 			m.cursor = 0
@@ -447,7 +608,23 @@ func (m Model) handleMainSelect() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.cursor == bookingEnd {
+	watchLabelIdx := bookingEnd
+	if m.cursor == watchLabelIdx {
+		m.screen = screenWatches
+		m.cursor = 0
+		m.watchesOffset = 0
+		m.message = ""
+		return m, nil
+	}
+
+	watchStart := watchLabelIdx + 1
+	watchEnd := watchStart + watchesShown
+	if m.cursor >= watchStart && m.cursor < watchEnd {
+		m.removeWatch(m.cursor - watchStart)
+		return m, nil
+	}
+
+	if m.cursor == watchEnd {
 		return m.openScheduleSettings()
 	}
 	return m, nil
@@ -490,6 +667,24 @@ func (m Model) schedRows() []schedRow {
 		rows = append(rows, schedRow{kind: schedRowWeekday, weekday: wd})
 	}
 	return rows
+}
+
+// openCalendar enters the calendar on the first room, at today's current
+// slot, fetching the room list first if it isn't loaded yet.
+func (m Model) openCalendar() (tea.Model, tea.Cmd) {
+	m.screen = screenCalendar
+	m.cursor = 0
+	m.message = ""
+	m.calGroupIdx = 0
+	m.calPassDate = ""
+	m.calRow = 0
+	m.calCol = 0
+	m.calJumpToNow = true
+	m.loading = true
+	if len(m.groups) == 0 {
+		return m, m.fetchGroups()
+	}
+	return m, m.fetchCalendar()
 }
 
 // openScheduleSettings enters the settings editor on a draft copy of the
@@ -628,7 +823,7 @@ func (m *Model) clearSchedRow() {
 // saveScheduleSettings applies the draft, persists it, and returns to the
 // main menu, running an immediate top-up pass if auto-book is on.
 func (m Model) saveScheduleSettings() (tea.Model, tea.Cmd) {
-	if err := schedule.Save(m.schedulePath, m.schedDraft); err != nil {
+	if err := m.store.SaveSchedule(m.schedDraft); err != nil {
 		m.message = errorStyle.Render("Save failed: " + err.Error())
 		return m, nil
 	}
@@ -636,6 +831,10 @@ func (m Model) saveScheduleSettings() (tea.Model, tea.Cmd) {
 	m.screen = screenMain
 	m.cursor = 0
 	if m.schedule.Enabled {
+		if len(m.watches) > 0 {
+			m.message = dimStyle.Render(fmt.Sprintf("Auto-book on; paused for %d targeted watch(es).", len(m.watches)))
+			return m, nil
+		}
 		m.message = dimStyle.Render("Auto-book on: " + m.schedule.Summary())
 		return m, m.checkSchedule()
 	}
@@ -670,6 +869,22 @@ func (m *Model) confirmCancelBooking(bk aptus.Booking) {
 	m.confirmAction = func() tea.Msg {
 		return actionDoneMsg{msg: "✓ Cancelled " + desc, err: client.Unbook(context.Background(), bk.BookingID)}
 	}
+}
+
+func (m *Model) removeWatch(index int) {
+	if index < 0 || index >= len(m.watches) {
+		return
+	}
+	removed := m.watches[index]
+	next := append([]watch.Watch(nil), m.watches[:index]...)
+	next = append(next, m.watches[index+1:]...)
+	if err := m.store.SaveWatches(next); err != nil {
+		m.message = errorStyle.Render("Save failed: " + err.Error())
+		return
+	}
+	m.watches = next
+	m.message = dimStyle.Render("Removed watch: " + removed.Desc())
+	m.clampCursor()
 }
 
 func (m Model) activeBookings() []aptus.Booking {

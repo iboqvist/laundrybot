@@ -2,8 +2,8 @@
 
 A TUI and MCP server for booking laundry slots on Aptus laundry-booking
 portals. Browse the calendar, book or cancel slots, keep a rolling chain of
-bookings topped up automatically, and mirror your bookings into your calendar
-app via iCal.
+bookings topped up automatically, watch a specific busy slot until it frees
+up, and mirror your bookings into your calendar app via iCal.
 
 > Set `APTUS_BASE_URL` to point at your portal.
 
@@ -42,10 +42,24 @@ laundrybot
 | ------------------ | ------------------------------- |
 | ↑/↓ or k/j         | Navigate                        |
 | Enter              | Select / Book / Cancel          |
+| w                  | Watch/unwatch unavailable slot  |
 | Tab / Shift+Tab    | Switch room                     |
 | ←/→ or h/l         | Change week                     |
 | r                  | Refresh                         |
 | q / Esc            | Back / Quit                     |
+
+## Targeted slot watches
+
+In the calendar, highlight an unavailable slot and press `w`. Laundrybot
+checks it every 30 seconds and books it if it becomes free. Press `w` again
+to remove the watch, or use **Manage watches** on the main menu. Watches are
+stored in `watches.json` in the config directory and are also available
+through the MCP tools `get_watches`, `add_watch`, and `remove_watch`.
+
+Targeted watches take priority over the general Auto-book schedule. While at
+least one watch is active, schedule top-ups pause so they cannot consume the
+portal's remaining booking capacity. Auto-book resumes after the watches are
+booked, removed, or expire.
 
 ## Auto-book schedule
 
@@ -106,15 +120,108 @@ push triggers a macOS automation prompt ("laundrybot wants to control
 Calendar"); if you deny it, allow it later under System Settings → Privacy &
 Security → Automation.
 
+## Telegram notifications
+
+laundrybot can message you on Telegram when a watched slot is booked (in
+both the TUI and headless mode). Create a bot with
+[@BotFather](https://t.me/BotFather), send your new bot any message, then
+find your chat id in the `chat.id` field of
+`https://api.telegram.org/bot<token>/getUpdates`. Set both in `config.env`
+(or the environment):
+
+```bash
+LAUNDRYBOT_TELEGRAM_TOKEN=123456:ABC-your-bot-token
+LAUNDRYBOT_TELEGRAM_CHAT_ID=123456789
+```
+
+A failed notification is reported as a warning and never affects booking.
+
+ntfy is supported as an alternative (or in addition):
+
+```bash
+LAUNDRYBOT_NTFY_URL=http://ntfy            # server base URL
+LAUNDRYBOT_NTFY_TOPIC=laundrybot-abc123   # topic to publish to
+LAUNDRYBOT_NTFY_TOKEN=tk_...              # optional bearer token
+```
+
 ## Headless mode
 
 ```bash
 laundrybot --watch
 ```
 
-Runs the auto-book schedule every 30s without the TUI — suited for a server,
-a tmux session, or a launchd/systemd service. Requires auto-book to be
-enabled in `schedule.json`.
+Checks targeted watches and the auto-book schedule every 30s without the TUI
+— suited for a server, a tmux session, or a launchd/systemd service. It exits
+after all watches resolve when Auto-book is off; with Auto-book enabled it
+keeps running. State files are re-read every poll, so edits apply within 30s.
+
+## Server mode and client mode
+
+```bash
+laundrybot --serve
+```
+
+Server mode runs the headless poller **and** an HTTP API for TUI/MCP
+clients. Clients authenticate with a bearer token:
+
+```bash
+export LAUNDRYBOT_SERVER_TOKEN=$(openssl rand -hex 32)
+laundrybot --serve   # listens on $LAUNDRYBOT_LISTEN, default :8080
+```
+
+The API (all routes under `/api`, all requiring the token):
+
+| Route                    | Purpose                                 |
+| ------------------------ | --------------------------------------- |
+| `GET /api/ping`          | connectivity + token check              |
+| `GET /api/bookings`      | current + past bookings                 |
+| `GET /api/slots`         | first available slots (`?count=`)       |
+| `GET /api/groups`        | bookable rooms                          |
+| `GET /api/calendar`      | week calendar (`?group_id=&pass_date=`) |
+| `POST /api/book`         | book a slot                             |
+| `POST /api/unbook`       | cancel a booking                        |
+| `GET`/`PUT /api/watches`  | list / replace targeted watches        |
+| `GET`/`PUT /api/schedule` | read / update the auto-book schedule   |
+
+To use it, set on the client machine:
+
+```bash
+LAUNDRYBOT_SERVER=https://laundrybot.example.com
+LAUNDRYBOT_SERVER_TOKEN=...
+```
+
+With `LAUNDRYBOT_SERVER` set, the TUI, `--watch`, and `laundrybot-mcp` run
+as thin clients: the server owns the portal session, the proxy (if the
+portal is geo-restricted), the watches, and the auto-book schedule; the
+client's local `watches.json`/`schedule.json` are ignored. Unset it to talk
+to the portal directly. In client mode a failed login means the server URL
+or token is wrong — the TUI cannot re-prompt for portal credentials.
+
+The server stays up even with nothing to monitor, so clients can add
+watches or enable auto-book at any time; changes apply on the next 30s
+poll.
+
+## Server deployment (Podman / Docker)
+
+The `Dockerfile` builds a minimal image that runs headless mode against a
+bind-mounted config directory:
+
+```bash
+docker build -t localhost/laundrybot:latest .
+docker run -d --restart always \
+  -v /srv/laundrybot/data:/config \
+  -e HTTPS_PROXY=http://proxy:8080 \
+  localhost/laundrybot:latest
+```
+
+The data directory holds `config.env` (mode 0600), `schedule.json`,
+`watches.json`, and the exported `bookings.ics`. For server mode add
+`LAUNDRYBOT_SERVER_TOKEN` and run the container with `--serve`. The image
+defaults to `TZ=Europe/Stockholm` so slot times match the portal. If the portal is
+geo-restricted, point `HTTPS_PROXY` at a proxy on the same container
+network; the Go HTTP client honours `HTTPS_PROXY`/`NO_PROXY`. With Auto-book
+enabled the poller runs forever; with only watches it exits once they all
+resolve (`--serve` never exits).
 
 ## MCP server
 
@@ -123,7 +230,8 @@ laundrybot-mcp
 ```
 
 Stdio MCP server exposing tools: `get_bookings`, `get_first_available`,
-`get_booking_groups`, `get_week_calendar`, `book_slot`, `unbook_slot`.
+`get_booking_groups`, `get_week_calendar`, `book_slot`, `unbook_slot`,
+`get_watches`, `add_watch`, `remove_watch`.
 
 Add to Claude Desktop / Claude Code:
 
@@ -141,6 +249,9 @@ Add to Claude Desktop / Claude Code:
   }
 }
 ```
+
+Or, against a `--serve` instance: set `LAUNDRYBOT_SERVER` and
+`LAUNDRYBOT_SERVER_TOKEN` instead of the `APTUS_*` variables.
 
 ## Security note
 

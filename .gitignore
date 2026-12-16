@@ -12,6 +12,3 @@ watches.json
 
 # OS
 .DS_Store
-
-# Local IDE / agent state
-.claude/

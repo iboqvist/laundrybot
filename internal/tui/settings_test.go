@@ -7,6 +7,7 @@ import (
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
 	"github.com/iboqvist/laundrybot/internal/schedule"
+	"github.com/iboqvist/laundrybot/internal/state"
 )
 
 func settingsModel(t *testing.T) (Model, string) {
@@ -17,7 +18,7 @@ func settingsModel(t *testing.T) (Model, string) {
 	if err := schedule.Save(path, seed); err != nil {
 		t.Fatal(err)
 	}
-	m := New(nil, path, "", "")
+	m := New(nil, &state.File{SchedulePath: path, WatchesPath: filepath.Join(t.TempDir(), "watches.json")}, "", "")
 	m.loading = false
 	m.groups = []aptus.BookingGroup{
 		{ID: 2, Name: "Tvättstuga 2 - Grupp 2"},
@@ -36,8 +37,8 @@ func step(t *testing.T, m Model, key string) Model {
 func TestSettingsAdjustSpacingAndSave(t *testing.T) {
 	m, path := settingsModel(t)
 
-	// Enter on the main menu's auto-book row (3 nav items, no bookings).
-	m.cursor = 3
+	// Enter on the main menu's auto-book row (3 nav items, then watches).
+	m.cursor = 4
 	res, _ := m.handleMainSelect()
 	m = res.(Model)
 	if m.screen != screenSchedSettings {

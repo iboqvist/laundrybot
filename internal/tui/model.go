@@ -7,11 +7,15 @@ package tui
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/iboqvist/laundrybot/internal/aptus"
 	"github.com/iboqvist/laundrybot/internal/ical"
+	"github.com/iboqvist/laundrybot/internal/notify"
 	"github.com/iboqvist/laundrybot/internal/schedule"
+	"github.com/iboqvist/laundrybot/internal/state"
+	"github.com/iboqvist/laundrybot/internal/watch"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -28,7 +32,9 @@ var (
 	freeStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
 	bookedStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("12"))
 	otherStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("13"))
+	watchStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 	headerStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "0", Dark: "15"})
+	todayStyle    = lipgloss.NewStyle().Bold(true).Reverse(true)
 )
 
 const (
@@ -48,9 +54,9 @@ const (
 	screenMain screen = iota
 	screenFirstAvailable
 	screenManageBookings
-	screenGroupPicker
 	screenCalendar
 	screenSchedSettings
+	screenWatches
 )
 
 // ── Messages ──────────────────────────────────────────────────────────────
@@ -82,12 +88,22 @@ type scheduleCheckDoneMsg struct {
 	bookedDescs []string
 	err         error
 }
+type watchCheckDoneMsg struct {
+	bookedDescs []string
+	remaining   []watch.Watch
+	expired     int
+}
 type calendarPushDoneMsg struct{ err error }
+type notifyDoneMsg struct{ err error }
 
 // ── Model ─────────────────────────────────────────────────────────────────
 
 type Model struct {
-	client *aptus.Client
+	client aptus.API
+
+	// store persists watches and the auto-book schedule. It is a file
+	// store in direct-portal mode and the remote client in server mode.
+	store state.Store
 
 	screen   screen
 	cursor   int
@@ -109,14 +125,20 @@ type Model struct {
 	calCol       int             // column in the grid (day index)
 	calColTarget int             // desired column after fetch (-1 = last column, >= 0 = exact)
 	calRowTarget int             // desired row after fetch (-1 = keep unset, >= 0 = exact)
+	calJumpToNow bool            // after fetch, put the cursor on today's current/next slot
 	calBookings  []aptus.Booking // user's bookings across all rooms
 
 	// Auto-booking schedule. schedDraft is the working copy edited on the
 	// settings screen; it's applied to schedule (and disk) on exit, so the
 	// poll ticker never books against a half-edited config.
-	schedule     schedule.Config
-	schedDraft   schedule.Config
-	schedulePath string
+	schedule   schedule.Config
+	schedDraft schedule.Config
+
+	// Watches are exact unavailable slots to monitor. They take priority over
+	// the broader schedule so auto-booking cannot consume the last portal slot
+	// while a targeted watch is outstanding.
+	watches       []watch.Watch
+	watchesOffset int
 
 	// iCal export; empty disables it. calendarName is the Calendar.app
 	// calendar mirrored via AppleScript push (empty disables; macOS only).
@@ -127,6 +149,10 @@ type Model struct {
 	calendarName   string
 	calendarPushed bool
 
+	// notifier messages the user when a watched slot is booked; nil is
+	// disabled.
+	notifier notify.Notifier
+
 	// Window
 	windowH int
 
@@ -136,26 +162,39 @@ type Model struct {
 	confirmAction func() tea.Msg
 }
 
-// New constructs a model. schedulePath holds the auto-booking preferences;
-// icsPath is where the iCal export is written ("" disables it); calendarName
-// is the Calendar.app calendar to push bookings into ("" disables it).
-func New(client *aptus.Client, schedulePath, icsPath, calendarName string) Model {
+// New constructs a model. store holds the auto-booking preferences and
+// targeted slot watches (local files or a remote server), icsPath is where
+// the iCal export is written ("" disables it), and calendarName is the
+// Calendar.app calendar to push bookings into ("" disables it).
+func New(client aptus.API, store state.Store, icsPath, calendarName string) Model {
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	m := Model{
 		client:       client,
-		schedulePath: schedulePath,
+		store:        store,
 		icsPath:      icsPath,
 		calendarName: calendarName,
 		screen:       screenMain,
 		spinner:      s,
 		loading:      true,
 	}
-	cfg, err := schedule.Load(schedulePath)
+	cfg, err := store.LoadSchedule()
 	m.schedule = cfg
 	if err != nil {
 		m.message = errorStyle.Render("Schedule config ignored: " + err.Error())
 	}
+	watches, watchErr := store.LoadWatches()
+	m.watches = watches
+	if watchErr != nil {
+		m.message = errorStyle.Render("Watch state ignored: " + watchErr.Error())
+	}
+	return m
+}
+
+// WithNotifier returns a copy of the model that sends a push message
+// whenever a watched slot is booked.
+func (m Model) WithNotifier(n notify.Notifier) Model {
+	m.notifier = n
 	return m
 }
 
@@ -164,11 +203,6 @@ func (m Model) Init() tea.Cmd {
 	// is off) — a single perpetual loop can't stack duplicates when the
 	// feature is toggled at runtime.
 	cmds := []tea.Cmd{m.spinner.Tick, m.doLogin, pollTicker()}
-	if m.schedule.Enabled {
-		// Run a top-up pass right away so a used-up booking is replaced as
-		// soon as the app opens, not 30s later.
-		cmds = append(cmds, m.checkSchedule())
-	}
 	return tea.Batch(cmds...)
 }
 
@@ -228,6 +262,57 @@ func (m *Model) shiftWeek(days int) {
 	m.calPassDate = d.AddDate(0, 0, days).Format("2006-01-02")
 }
 
+// calCellDate computes the date represented by a calendar column. Aptus
+// calendars start on Monday, and watches persist the result at local midnight.
+func (m Model) calCellDate(col int) time.Time {
+	ref := time.Now()
+	if m.calPassDate != "" {
+		ref, _ = time.ParseInLocation("2006-01-02", m.calPassDate, time.Local)
+	}
+	offset := int(time.Monday - ref.Weekday())
+	if ref.Weekday() == time.Sunday {
+		offset = -6
+	}
+	day := ref.AddDate(0, 0, offset+col)
+	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local)
+}
+
+// calTodayCol returns the column showing now's date, or -1 when the loaded
+// week doesn't include it.
+func (m Model) calTodayCol(now time.Time) int {
+	y, mo, d := now.Date()
+	for col := range m.days {
+		cy, cmo, cd := m.calCellDate(col).Date()
+		if cy == y && cmo == mo && cd == d {
+			return col
+		}
+	}
+	return -1
+}
+
+// calNowRow returns the row of the slot in col that is running at now, or
+// the next one to start. Once the day's last slot has ended it returns the
+// last row.
+func (m Model) calNowRow(col int, now time.Time) int {
+	if col < 0 || col >= len(m.days) {
+		return 0
+	}
+	intervals := m.days[col].Intervals
+	clock := now.Format("15:04")
+	for i, iv := range intervals {
+		_, end, ok := strings.Cut(normalizeWS(iv.TimeSlot), "-")
+		if !ok {
+			continue
+		}
+		// "HH:MM" compares correctly as a string; an end of 00:00 means
+		// midnight, which is after any clock time of the same day.
+		if end > clock || end == "00:00" || end == "24:00" {
+			return i
+		}
+	}
+	return max(len(intervals)-1, 0)
+}
+
 func pollTicker() tea.Cmd {
 	return tea.Tick(pollEvery, func(time.Time) tea.Msg {
 		return pollTickMsg{}
@@ -244,6 +329,36 @@ func (m Model) checkSchedule() tea.Cmd {
 			descs[i] = b.Desc()
 		}
 		return scheduleCheckDoneMsg{bookedDescs: descs, err: err}
+	}
+}
+
+func (m Model) checkWatches() tea.Cmd {
+	watches := append([]watch.Watch(nil), m.watches...)
+	client := m.client
+	return func() tea.Msg {
+		result := watch.RunPass(context.Background(), client, watches, time.Now())
+		descs := make([]string, len(result.Booked))
+		for i, w := range result.Booked {
+			descs[i] = w.Desc()
+		}
+		return watchCheckDoneMsg{
+			bookedDescs: descs,
+			remaining:   result.Remaining,
+			expired:     result.Expired,
+		}
+	}
+}
+
+// notifyBooked messages the user about freshly booked watched slots. It
+// returns nil when no notifier is configured.
+func (m Model) notifyBooked(descs []string) tea.Cmd {
+	if m.notifier == nil || !m.notifier.Enabled() {
+		return nil
+	}
+	n := m.notifier
+	text := "Watched slot booked: " + strings.Join(descs, ", ")
+	return func() tea.Msg {
+		return notifyDoneMsg{err: n.Send(context.Background(), text)}
 	}
 }
 
@@ -275,8 +390,6 @@ func (m Model) refreshCurrentScreen() tea.Cmd {
 		return m.fetchSlots()
 	case screenCalendar:
 		return m.fetchCalendar()
-	case screenGroupPicker:
-		return m.fetchGroups()
 	}
 	return nil
 }

@@ -89,7 +89,7 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default(), fmt.Errorf("parse %s: %w", path, err)
 	}
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return Default(), fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
@@ -108,7 +108,7 @@ func Save(path string, cfg Config) error {
 	return os.Rename(tmp, path)
 }
 
-func (c Config) validate() error {
+func (c Config) Validate() error {
 	if c.TargetBookings < 1 {
 		return fmt.Errorf("targetBookings must be at least 1")
 	}

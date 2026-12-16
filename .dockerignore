@@ -1,0 +1,9 @@
+# Allowlist: exclude everything, then re-include only what the image build
+# needs (go.mod, go.sum, cmd/, internal/). Anything else in a working
+# checkout — local state, secrets, editor/agent scratch dirs — stays out of
+# the build context without having to be listed here.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/

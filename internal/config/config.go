@@ -55,3 +55,12 @@ func SchedulePath() (string, error) {
 	}
 	return filepath.Join(d, "schedule.json"), nil
 }
+
+// WatchesPath returns the path to the targeted slot-watch state.
+func WatchesPath() (string, error) {
+	d, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "watches.json"), nil
+}
