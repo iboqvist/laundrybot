@@ -11,10 +11,13 @@ import (
 )
 
 func TestNtfySendPublishesMessage(t *testing.T) {
-	var gotPath, gotAuth, gotBody string
+	var gotPath, gotAuth, gotBody, gotTitle, gotPriority, gotTags string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
+		gotTitle = r.Header.Get("Title")
+		gotPriority = r.Header.Get("Priority")
+		gotTags = r.Header.Get("Tags")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 	}))
@@ -32,6 +35,9 @@ func TestNtfySendPublishesMessage(t *testing.T) {
 	}
 	if gotBody != "Tvätt & tork — bokad" {
 		t.Errorf("body = %q", gotBody)
+	}
+	if gotTitle != "laundrybot" || gotPriority != "4" || gotTags != "calendar" {
+		t.Errorf("headers: title=%q priority=%q tags=%q", gotTitle, gotPriority, gotTags)
 	}
 }
 

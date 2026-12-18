@@ -41,6 +41,11 @@ func (n Ntfy) Send(ctx context.Context, text string) error {
 		return redact(err, "ntfy", n.Token)
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	// Booking events are time-sensitive: high priority (heads-up) with a
+	// title and a calendar tag so they read well in the ntfy app.
+	req.Header.Set("Title", "laundrybot")
+	req.Header.Set("Priority", "4")
+	req.Header.Set("Tags", "calendar")
 	if n.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+n.Token)
 	}
